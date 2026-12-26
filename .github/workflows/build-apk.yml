@@ -1,0 +1,100 @@
+name: Build gles engine.apk
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      bundle_scope:
+        description: "Official FNF assets bundle scope (core = Tutorial + Week 1 lightweight, all = every song)"
+        required: false
+        default: "core"
+        type: choice
+        options:
+          - core
+          - all
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    env:
+      ANDROID_NDK_VERSION: "26.3.11579264"
+      MIN_SDK: "26"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clone & bundle official FunkinCrew/funkin.assets
+        run: |
+          SCOPE="${{ github.event.inputs.bundle_scope || 'core' }}"
+          echo "Bundling funkin.assets scope: $SCOPE"
+          git clone --depth 1 https://github.com/FunkinCrew/funkin.assets.git /tmp/funkin-assets
+          python3 -m pip install -q pillow && python3 scripts/bundle_funkin_assets.py \
+            --assets-dir /tmp/funkin-assets \
+            --out-dir android/app/src/main/assets/mods/fnf_official \
+            --scope "$SCOPE"
+          du -sh android/app/src/main/assets/mods/fnf_official
+
+      - name: Install Rust toolchain & Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Setup Android SDK & pinned NDK r26 LTS
+        run: |
+          SDKMANAGER=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -n 1)
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null
+          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0" "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Run Rust unit tests
+        run: cargo test --lib
+
+      - name: Compile Rust engine (.so) for arm64-v8a and armeabi-v7a
+        run: |
+          cargo ndk \
+            --platform "${MIN_SDK}" \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -o android/app/src/main/jniLibs \
+            build --release
+
+      - name: Set up Java 17 & Gradle
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+          validate-wrappers: false
+
+      - name: Assemble debug APK (v1 + v2 signed, extractNativeLibs=true)
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+
+      - name: Locate APK and rename to gles engine.apk
+        run: |
+          APK_PATH=$(find android/app/build/outputs/apk/debug -name '*.apk' | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "No APK found!"
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$APK_PATH" "dist/gles engine.apk"
+          ls -lh "dist/gles engine.apk"
+
+      - name: Upload gles engine.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gles-engine-apk
+          path: "dist/gles engine.apk"
+          if-no-files-found: error

@@ -1,0 +1,1328 @@
+pub mod chart_editor;
+//! Full Gles Engine state machine rewritten from FunkinCrew/Funkin V-Slice.
+//! Includes: Title, MainMenu, StoryMode, Freeplay (with difficulty & saved highscores),
+//! CharacterSelect, Play (countdown, dual voices, splashes, character poses, health icons),
+//! Pause, Result, Mods (GMod v1 / V-Slice), and 100% Touch-Friendly Options (4 tabs).
+
+use crate::audio::{AudioEngine, SfxKind};
+use crate::chart::LoadedSong;
+use crate::core::conductor::Conductor;
+use crate::core::constants::{
+    COLOR_HEALTH_GREEN, COLOR_HEALTH_RED, COLOR_NOTES, DESIGN_HEIGHT, DESIGN_WIDTH, ENGINE_NAME,
+    ENGINE_VERSION, HEALTH_BAD_BONUS, HEALTH_GOOD_BONUS, HEALTH_HOLD_BONUS_PER_SECOND,
+    HEALTH_MAX, HEALTH_MIN, HEALTH_MISS_PENALTY, HEALTH_SHIT_BONUS, HEALTH_SICK_BONUS,
+    HEALTH_STARTING, NUM_LANES, SCORE_GHOST_MISS_PENALTY, SCORE_HOLD_BONUS_PER_SECOND,
+    TARGET_API_LABEL, UI_ACCENT, UI_BG, UI_BORDER, UI_SURFACE, UI_SURFACE_ALT, UI_TEXT,
+    UI_TEXT_MUTED,
+};
+use crate::core::scoring::{
+    hit_window_ms, judge_note, miss_score, score_note, Judgement, ScoreTally, ScoringSystem,
+};
+use crate::input::{compute_touch_zones, InputState, Rect, TouchLayoutMode};
+use crate::modding::ModManager;
+use crate::render::BatchRenderer;
+use crate::save::SaveData;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenState {
+    Title,
+    MainMenu,
+    StoryMode,
+    Freeplay,
+    CharacterSelect,
+    Play,
+    Result,
+    Mods,
+    Options,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptionsTab {
+    Prefs,
+    Controls,
+    Audio,
+    Save,
+}
+
+#[derive(Debug, Clone)]
+struct SplashParticle {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    life: f32,
+    color: [f32; 4],
+}
+
+pub struct Game {
+    pub state: ScreenState,
+    pub paused: bool,
+    pub save_path: PathBuf,
+    pub save: SaveData,
+    pub conductor: Conductor,
+    pub mod_manager: ModManager,
+    pub audio: AudioEngine,
+    pub renderer: BatchRenderer,
+    pub input: InputState,
+
+    // Menu navigation
+    pub menu_index: usize,
+    pub song_index: usize,
+    pub diff_index: usize,
+    pub options_tab: OptionsTab,
+    pub char_index: usize,
+    pub stage_index: usize,
+
+    // Story mode playlist
+    pub story_active: bool,
+    pub story_queue: Vec<usize>,
+    pub story_total_score: i32,
+
+    // Active gameplay state
+    pub active_song: Option<LoadedSong>,
+    pub tally: ScoreTally,
+    pub health: f32,
+    pub song_time_ms: f64,
+    pub countdown_step: i32, // 3, 2, 1, 0 (GO), -1 (done)
+    pub last_judgement: Option<(Judgement, f32, i32)>,
+    pub receptor_flash: [f32; NUM_LANES],
+    pub player_pose: (i8, f32),
+    pub opp_pose: (i8, f32),
+    pub flashes: Vec<SplashParticle>,
+    pub flash_alpha: f32,
+    pub beat_bop: f32,
+    pub elapsed_sec: f64,
+    pub new_highscore: bool,
+    pub reset_confirm_armed: bool,
+    pub status_banner: Option<(String, f32)>,
+}
+
+const MENU_ITEMS: [&str; 5] = ["STORY MODE", "FREEPLAY", "CHARACTERS", "MODS", "OPTIONS"];
+const DIFFS: [&str; 3] = ["easy", "normal", "hard"];
+const BUILTIN_CHARS: [(&str, [f32; 4]); 3] = [
+    ("BF (CYAN)", [0.10, 0.78, 0.96, 1.0]),
+    ("PICO (GREEN)", [0.22, 0.86, 0.46, 1.0]),
+    ("NENE (CORAL)", [0.98, 0.30, 0.44, 1.0]),
+];
+const BUILTIN_STAGES: [(&str, [f32; 4]); 3] = [
+    ("MAIN STAGE", [0.06, 0.07, 0.09, 1.0]),
+    ("PHILLY NIGHT", [0.05, 0.08, 0.13, 1.0]),
+    ("STUDIO DARK", [0.08, 0.07, 0.09, 1.0]),
+];
+
+impl Game {
+    pub fn new(mod_paths: Vec<PathBuf>, save_path: PathBuf) -> Self {
+        let save = SaveData::load(&save_path);
+        let mut mod_manager = ModManager::new(mod_paths);
+        for m in &mut mod_manager.mods {
+            if let Some(&enabled) = save.mod_enabled.get(&m.manifest.id) {
+                m.manifest.enabled = enabled;
+            }
+        }
+        let audio = AudioEngine::new();
+        audio.set_volumes(
+            save.settings.master_volume,
+            save.settings.inst_volume,
+            save.settings.voices_volume,
+        );
+
+        Self {
+            state: ScreenState::Title,
+            paused: false,
+            save_path,
+            save,
+            conductor: Conductor::new(120.0),
+            mod_manager,
+            audio,
+            renderer: BatchRenderer::new(),
+            input: InputState::default(),
+            menu_index: 0,
+            song_index: 0,
+            diff_index: 1,
+            options_tab: OptionsTab::Prefs,
+            char_index: 0,
+            stage_index: 0,
+            story_active: false,
+            story_queue: Vec::new(),
+            story_total_score: 0,
+            active_song: None,
+            tally: ScoreTally::default(),
+            health: HEALTH_STARTING,
+            song_time_ms: 0.0,
+            countdown_step: -1,
+            last_judgement: None,
+            receptor_flash: [0.0; NUM_LANES],
+            player_pose: (-1, 0.0),
+            opp_pose: (-1, 0.0),
+            flashes: Vec::new(),
+            flash_alpha: 0.0,
+            beat_bop: 0.0,
+            elapsed_sec: 0.0,
+            new_highscore: false,
+            reset_confirm_armed: false,
+            status_banner: None,
+        }
+    }
+
+    fn persist_save(&self) {
+        self.save.save(&self.save_path);
+    }
+
+    fn banner(&mut self, msg: &str) {
+        self.status_banner = Some((msg.to_string(), 1.6));
+    }
+
+    pub fn update(&mut self, dt_sec: f32) {
+        let dt = dt_sec.clamp(0.0, 0.05);
+        self.elapsed_sec += dt as f64;
+        self.beat_bop = (self.beat_bop - dt * 4.5).max(0.0);
+        self.flash_alpha = (self.flash_alpha - dt * 3.0).max(0.0);
+
+        for f in &mut self.receptor_flash {
+            *f = (*f - dt * 5.5).max(0.0);
+        }
+        if self.player_pose.1 > 0.0 {
+            self.player_pose.1 -= dt;
+            if self.player_pose.1 <= 0.0 {
+                self.player_pose.0 = -1;
+            }
+        }
+        if self.opp_pose.1 > 0.0 {
+            self.opp_pose.1 -= dt;
+            if self.opp_pose.1 <= 0.0 {
+                self.opp_pose.0 = -1;
+            }
+        }
+        self.flashes.retain_mut(|p| {
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            p.life -= dt * 2.4;
+            p.life > 0.0
+        });
+        if let Some((_, ref mut t)) = self.status_banner {
+            *t -= dt;
+            if *t <= 0.0 {
+                self.status_banner = None;
+            }
+        }
+        if let Some((_, ref mut t, _)) = self.last_judgement {
+            *t -= dt;
+            if *t <= 0.0 {
+                self.last_judgement = None;
+            }
+        }
+
+        match self.state {
+            ScreenState::Title => self.update_title(),
+            ScreenState::MainMenu => self.update_main_menu(),
+            ScreenState::StoryMode => self.update_story_mode(),
+            ScreenState::Freeplay => self.update_freeplay(),
+            ScreenState::CharacterSelect => self.update_char_select(),
+            ScreenState::Play => self.update_play(dt),
+            ScreenState::Result => self.update_result(),
+            ScreenState::Mods => self.update_mods(),
+            ScreenState::Options => self.update_options(),
+        }
+
+        self.renderer.camera_zoom = 1.0 + self.beat_bop * 0.022;
+        self.input.begin_frame();
+    }
+
+    fn update_title(&mut self) {
+        let tick = self.conductor.update(self.elapsed_sec * 1000.0);
+        if tick.beat_hit {
+            self.beat_bop = 1.0;
+        }
+        if self.input.key_confirm || !self.input.tap_events.is_empty() {
+            self.audio.play_sfx(SfxKind::Confirm);
+            self.state = ScreenState::MainMenu;
+        }
+    }
+
+    fn update_main_menu(&mut self) {
+        let tick = self.conductor.update(self.elapsed_sec * 1000.0);
+        if tick.beat_hit {
+            self.beat_bop = 0.5;
+        }
+        if self.input.key_up {
+            self.menu_index = (self.menu_index + MENU_ITEMS.len() - 1) % MENU_ITEMS.len();
+            self.audio.play_sfx(SfxKind::Scroll);
+        }
+        if self.input.key_down {
+            self.menu_index = (self.menu_index + 1) % MENU_ITEMS.len();
+            self.audio.play_sfx(SfxKind::Scroll);
+        }
+        if self.input.key_back {
+            self.audio.play_sfx(SfxKind::Cancel);
+            self.state = ScreenState::Title;
+            return;
+        }
+
+        let mut activated: Option<usize> = None;
+        if self.input.key_confirm {
+            activated = Some(self.menu_index);
+        }
+        for (tx, ty) in self.input.tap_events.clone() {
+            for i in 0..MENU_ITEMS.len() {
+                if menu_button_rect(i).contains(tx, ty) {
+                    self.menu_index = i;
+                    activated = Some(i);
+                }
+            }
+        }
+
+        if let Some(idx) = activated {
+            self.audio.play_sfx(SfxKind::Confirm);
+            match idx {
+                0 => self.state = ScreenState::StoryMode,
+                1 => self.state = ScreenState::Freeplay,
+                2 => self.state = ScreenState::CharacterSelect,
+                3 => self.state = ScreenState::Mods,
+                4 => self.state = ScreenState::Options,
+                _ => {}
+            }
+        }
+    }
+
+    fn update_story_mode(&mut self) {
+        if self.input.key_back {
+            self.audio.play_sfx(SfxKind::Cancel);
+            self.state = ScreenState::MainMenu;
+            return;
+        }
+        for (tx, ty) in self.input.tap_events.clone() {
+            if back_button_rect().contains(tx, ty) {
+                self.audio.play_sfx(SfxKind::Cancel);
+                self.state = ScreenState::MainMenu;
+                return;
+            }
+            if Rect { x: 80.0, y: 180.0, w: 1120.0, h: 160.0 }.contains(tx, ty) {
+                self.audio.play_sfx(SfxKind::Confirm);
+                self.story_active = true;
+                self.story_total_score = 0;
+                self.story_queue = (1..self.mod_manager.songs.len()).collect();
+                self.start_song(0);
+                return;
+            }
+        }
+    }
+
+    fn update_freeplay(&mut self) {
+        let count = self.mod_manager.songs.len().max(1);
+        if self.input.key_back {
+            self.audio.play_sfx(SfxKind::Cancel);
+            self.state = ScreenState::MainMenu;
+            return;
+        }
+        if self.input.key_up {
+            self.song_index = (self.song_index + count - 1) % count;
+            self.audio.play_sfx(SfxKind::Scroll);
+        }
+        if self.input.key_down {
+            self.song_index = (self.song_index + 1) % count;
+            self.audio.play_sfx(SfxKind::Scroll);
+        }
+        if self.input.key_confirm {
+            self.story_active = false;
+            self.start_song(self.song_index);
+            return;
+        }
+
+        for (tx, ty) in self.input.tap_events.clone() {
+            if back_button_rect().contains(tx, ty) {
+                self.audio.play_sfx(SfxKind::Cancel);
+                self.state = ScreenState::MainMenu;
+                return;
+            }
+            // Touch difficulty selector pills at top right
+            for d in 0..DIFFS.len() {
+                let dr = Rect { x: 820.0 + d as f32 * 140.0, y: 24.0, w: 126.0, h: 44.0 };
+                if dr.contains(tx, ty) {
+                    self.diff_index = d;
+                    self.audio.play_sfx(SfxKind::Scroll);
+                    return;
+                }
+            }
+            for i in 0..self.mod_manager.songs.len().min(6) {
+                if list_row_rect(i).contains(tx, ty) {
+                    self.song_index = i;
+                    self.story_active = false;
+                    self.start_song(i);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn update_char_select(&mut self) {
+        if self.input.key_back {
+            self.audio.play_sfx(SfxKind::Cancel);
+            self.state = ScreenState::MainMenu;
+            return;
+        }
+        for (tx, ty) in self.input.tap_events.clone() {
+            if back_button_rect().contains(tx, ty) {
+                self.audio.play_sfx(SfxKind::Cancel);
+                self.state = ScreenState::MainMenu;
+                return;
+            }
+            for i in 0..BUILTIN_CHARS.len() {
+                if Rect { x: 70.0 + i as f32 * 386.0, y: 150.0, w: 356.0, h: 210.0 }.contains(tx, ty) {
+                    self.char_index = i;
+                    self.save.settings.selected_character = BUILTIN_CHARS[i].0.to_string();
+                    self.persist_save();
+                    self.audio.play_sfx(SfxKind::Confirm);
+                    return;
+                }
+            }
+            for i in 0..BUILTIN_STAGES.len() {
+                if Rect { x: 70.0 + i as f32 * 386.0, y: 440.0, w: 356.0, h: 170.0 }.contains(tx, ty) {
+                    self.stage_index = i;
+                    self.save.settings.selected_stage = BUILTIN_STAGES[i].0.to_string();
+                    self.persist_save();
+                    self.audio.play_sfx(SfxKind::Confirm);
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn start_song(&mut self, index: usize) {
+        let Some(mut song) = self.mod_manager.songs.get(index).cloned() else {
+            return;
+        };
+        song.difficulty = DIFFS[self.diff_index].to_string();
+        song.reset_runtime_state();
+        self.conductor.audio_offset_ms = self.save.settings.audio_offset_ms as f64;
+        self.conductor.map_time_changes(song.time_changes.clone());
+
+        self.audio.stop();
+        self.audio.set_volumes(
+            self.save.settings.master_volume,
+            self.save.settings.inst_volume,
+            self.save.settings.voices_volume,
+        );
+        self.audio.load_song_tracks(
+            song.inst_path.as_deref(),
+            song.voices_player_path.as_deref(),
+            song.voices_opponent_path.as_deref(),
+            song.initial_bpm(),
+            song.duration_ms,
+        );
+        self.audio.play();
+
+        self.tally.reset();
+        self.health = HEALTH_STARTING;
+        self.song_time_ms = 0.0;
+        self.countdown_step = 3;
+        self.last_judgement = None;
+        self.flashes.clear();
+        self.player_pose = (-1, 0.0);
+        self.opp_pose = (-1, 0.0);
+        self.new_highscore = false;
+        self.paused = false;
+        self.active_song = Some(song);
+        self.state = ScreenState::Play;
+    }
+
+    fn spawn_splash(&mut self, x: f32, y: f32, color: [f32; 4]) {
+        if !self.save.settings.note_splashes {
+            return;
+        }
+        for i in 0..6 {
+            let angle = (i as f32 / 6.0) * std::f32::consts::TAU + (self.elapsed_sec as f32);
+            let spd = 140.0 + (i % 3) as f32 * 55.0;
+            self.flashes.push(SplashParticle {
+                x,
+                y,
+                vx: angle.cos() * spd,
+                vy: angle.sin() * spd,
+                life: 1.0,
+                color,
+            });
+        }
+    }
+
+    fn update_play(&mut self, dt: f32) {
+        let pause_btn = Rect { x: DESIGN_WIDTH - 124.0, y: 18.0, w: 102.0, h: 42.0 };
+        let taps = self.input.tap_events.clone();
+        for &(tx, ty) in &taps {
+            if !self.paused && pause_btn.contains(tx, ty) {
+                self.paused = true;
+                self.audio.pause();
+                return;
+            }
+        }
+        if self.input.key_back {
+            self.paused = !self.paused;
+            if self.paused {
+                self.audio.pause();
+            } else {
+                self.audio.play();
+            }
+            return;
+        }
+        if self.paused {
+            for (tx, ty) in taps {
+                if Rect { x: 460.0, y: 240.0, w: 360.0, h: 54.0 }.contains(tx, ty) {
+                    self.paused = false;
+                    self.audio.play();
+                    return;
+                }
+                if Rect { x: 460.0, y: 308.0, w: 360.0, h: 54.0 }.contains(tx, ty) {
+                    self.start_song(self.song_index);
+                    return;
+                }
+                if Rect { x: 460.0, y: 376.0, w: 360.0, h: 54.0 }.contains(tx, ty) {
+                    self.save.settings.downscroll = !self.save.settings.downscroll;
+                    self.persist_save();
+                    return;
+                }
+                if Rect { x: 460.0, y: 444.0, w: 360.0, h: 54.0 }.contains(tx, ty) {
+                    self.save.settings.botplay = !self.save.settings.botplay;
+                    self.persist_save();
+                    return;
+                }
+                if Rect { x: 460.0, y: 512.0, w: 360.0, h: 54.0 }.contains(tx, ty) {
+                    self.audio.stop();
+                    self.paused = false;
+                    self.story_active = false;
+                    self.state = ScreenState::Freeplay;
+                    return;
+                }
+            }
+            return;
+        }
+
+        if self.audio.is_active() {
+            let a_ms = self.audio.position_ms();
+            if a_ms > self.song_time_ms {
+                self.song_time_ms = a_ms;
+            } else {
+                self.song_time_ms += (dt as f64) * 1000.0;
+            }
+        } else {
+            self.song_time_ms += (dt as f64) * 1000.0;
+        }
+
+        // 3-2-1-GO countdown synced to initial 1.8s buffer
+        let next_cd = if self.song_time_ms < 450.0 {
+            3
+        } else if self.song_time_ms < 900.0 {
+            2
+        } else if self.song_time_ms < 1350.0 {
+            1
+        } else if self.song_time_ms < 1800.0 {
+            0
+        } else {
+            -1
+        };
+        if next_cd != self.countdown_step {
+            self.countdown_step = next_cd;
+            match next_cd {
+                3 => self.audio.play_sfx(SfxKind::Countdown3),
+                2 => self.audio.play_sfx(SfxKind::Countdown2),
+                1 => self.audio.play_sfx(SfxKind::Countdown1),
+                0 => self.audio.play_sfx(SfxKind::CountdownGo),
+                _ => {}
+            }
+        }
+
+        let tick = self.conductor.update(self.song_time_ms);
+        if tick.beat_hit {
+            self.beat_bop = 0.85;
+        }
+
+        let sys = self.save.settings.scoring_system;
+        let window = hit_window_ms(sys);
+        let botplay = self.save.settings.botplay;
+        let ghost = self.save.settings.ghost_tapping;
+        let downscroll = self.save.settings.downscroll;
+        let receptor_y = if downscroll { 560.0 } else { 118.0 };
+        let plr_start_x = 772.0;
+        let lane_step = 104.0;
+        let song_t = self.conductor.effective_position();
+
+        let mut pending_splashes = Vec::new();
+        let mut song_finished = false;
+        let mut missed_any = false;
+
+        if let Some(song) = self.active_song.as_mut() {
+            for n in &mut song.notes {
+                if !n.is_player && !n.hit && song_t >= n.time_ms {
+                    n.hit = true;
+                    self.opp_pose = (n.lane as i8, 0.28);
+                }
+            }
+
+            if botplay {
+                for n in &mut song.notes {
+                    if n.is_player && !n.hit && song_t >= n.time_ms {
+                        n.hit = true;
+                        let lane = (n.lane as usize).min(NUM_LANES - 1);
+                        self.receptor_flash[lane] = 1.0;
+                        self.player_pose = (lane as i8, 0.28);
+                        self.audio.set_player_voice_muted(false);
+                        pending_splashes.push((plr_start_x + lane as f32 * lane_step, receptor_y, COLOR_NOTES[lane]));
+                        self.tally.record(Judgement::Sick, score_note(0.0, sys));
+                        self.health = (self.health + HEALTH_SICK_BONUS).clamp(HEALTH_MIN, HEALTH_MAX);
+                        self.last_judgement = Some((Judgement::Sick, 0.55, 0));
+                        if n.length_ms > 0.0 {
+                            n.holding = true;
+                        }
+                    }
+                }
+            } else {
+                for lane in 0..NUM_LANES {
+                    if self.input.lane_just_pressed[lane] {
+                        self.receptor_flash[lane] = 1.0;
+                        let mut best_idx: Option<usize> = None;
+                        let mut best_abs = f64::MAX;
+                        for (i, n) in song.notes.iter().enumerate() {
+                            if !n.is_player || n.hit || n.missed || n.lane as usize != lane {
+                                continue;
+                            }
+                            let diff = (song_t - n.time_ms).abs();
+                            if diff <= window && diff < best_abs {
+                                best_abs = diff;
+                                best_idx = Some(i);
+                            }
+                        }
+
+                        if let Some(i) = best_idx {
+                            let n = &mut song.notes[i];
+                            let diff_ms = song_t - n.time_ms;
+                            let j = judge_note(diff_ms, sys);
+                            let pts = score_note(diff_ms, sys);
+                            n.hit = true;
+                            if n.length_ms > 0.0 {
+                                n.holding = true;
+                            }
+                            self.player_pose = (lane as i8, 0.28);
+                            self.audio.set_player_voice_muted(false);
+                            if j == Judgement::Sick {
+                                pending_splashes.push((plr_start_x + lane as f32 * lane_step, receptor_y, COLOR_NOTES[lane]));
+                            }
+                            self.tally.record(j, pts);
+                            let dh = match j {
+                                Judgement::Sick => HEALTH_SICK_BONUS,
+                                Judgement::Good => HEALTH_GOOD_BONUS,
+                                Judgement::Bad => HEALTH_BAD_BONUS,
+                                Judgement::Shit => HEALTH_SHIT_BONUS,
+                                Judgement::Miss => HEALTH_MISS_PENALTY,
+                            };
+                            self.health = (self.health + dh).clamp(HEALTH_MIN, HEALTH_MAX);
+                            self.last_judgement = Some((j, 0.60, diff_ms as i32));
+                        } else if !ghost {
+                            self.tally.score += SCORE_GHOST_MISS_PENALTY;
+                            self.health = (self.health + HEALTH_MISS_PENALTY).clamp(HEALTH_MIN, HEALTH_MAX);
+                            missed_any = true;
+                        }
+                    }
+                }
+            }
+
+            for n in &mut song.notes {
+                if !n.is_player {
+                    continue;
+                }
+                if n.holding && n.length_ms > 0.0 {
+                    let lane = (n.lane as usize).min(NUM_LANES - 1);
+                    if botplay || self.input.lane_held[lane] {
+                        n.hold_progress_ms = (n.hold_progress_ms + (dt as f64) * 1000.0).min(n.length_ms);
+                        self.health = (self.health + HEALTH_HOLD_BONUS_PER_SECOND * dt).clamp(HEALTH_MIN, HEALTH_MAX);
+                        self.tally.score += (SCORE_HOLD_BONUS_PER_SECOND * dt) as i32;
+                        if n.hold_progress_ms >= n.length_ms {
+                            n.holding = false;
+                        }
+                    } else {
+                        n.holding = false;
+                    }
+                }
+                if !n.hit && !n.missed && song_t - n.time_ms > window {
+                    n.missed = true;
+                    missed_any = true;
+                    self.tally.record(Judgement::Miss, miss_score(sys));
+                    self.health = (self.health + HEALTH_MISS_PENALTY).clamp(HEALTH_MIN, HEALTH_MAX);
+                    self.last_judgement = Some((Judgement::Miss, 0.55, window as i32));
+                }
+            }
+
+            if self.song_time_ms >= song.duration_ms {
+                song_finished = true;
+            }
+        }
+
+        if missed_any {
+            self.audio.set_player_voice_muted(true);
+            self.audio.play_sfx(SfxKind::Miss);
+            if self.save.settings.flashing_lights {
+                self.flash_alpha = 0.25;
+            }
+        }
+        for (sx, sy, col) in pending_splashes {
+            self.spawn_splash(sx, sy, col);
+        }
+
+        if song_finished {
+            self.audio.stop();
+            if let Some(song) = &self.active_song {
+                self.new_highscore = self.save.record_score(
+                    &song.id,
+                    &song.difficulty,
+                    self.tally.score,
+                    self.tally.accuracy_percent(),
+                    self.tally.rank_letter(),
+                    self.tally.max_combo,
+                );
+                self.persist_save();
+            }
+            if self.story_active && !self.story_queue.is_empty() {
+                self.story_total_score += self.tally.score;
+                let next_idx = self.story_queue.remove(0);
+                self.start_song(next_idx);
+            } else {
+                self.story_active = false;
+                self.state = ScreenState::Result;
+            }
+        }
+    }
+
+    fn update_result(&mut self) {
+        if self.input.key_confirm || self.input.key_back {
+            self.state = ScreenState::Freeplay;
+            return;
+        }
+        for (tx, ty) in self.input.tap_events.clone() {
+            if Rect { x: 410.0, y: 540.0, w: 220.0, h: 58.0 }.contains(tx, ty) {
+                self.start_song(self.song_index);
+                return;
+            }
+            if Rect { x: 650.0, y: 540.0, w: 220.0, h: 58.0 }.contains(tx, ty) {
+                self.state = ScreenState::Freeplay;
+                return;
+            }
+        }
+    }
+
+    fn update_mods(&mut self) {
+        if self.input.key_back {
+            self.state = ScreenState::MainMenu;
+            return;
+        }
+        let rescan = Rect { x: DESIGN_WIDTH - 220.0, y: 24.0, w: 186.0, h: 46.0 };
+        for (tx, ty) in self.input.tap_events.clone() {
+            if back_button_rect().contains(tx, ty) {
+                self.state = ScreenState::MainMenu;
+                return;
+            }
+            if rescan.contains(tx, ty) {
+                self.mod_manager.rescan();
+                self.banner("MODS RESCANNED");
+                return;
+            }
+            for i in 0..self.mod_manager.mods.len().min(6) {
+                if list_row_rect(i).contains(tx, ty) {
+                    self.mod_manager.toggle_mod(i);
+                    let id = self.mod_manager.mods[i].manifest.id.clone();
+                    let en = self.mod_manager.mods[i].manifest.enabled;
+                    self.save.mod_enabled.insert(id, en);
+                    self.persist_save();
+                    self.audio.play_sfx(SfxKind::Scroll);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn update_options(&mut self) {
+        if self.input.key_back {
+            self.audio.play_sfx(SfxKind::Cancel);
+            self.state = ScreenState::MainMenu;
+            return;
+        }
+        let tabs = [
+            OptionsTab::Prefs,
+            OptionsTab::Controls,
+            OptionsTab::Audio,
+            OptionsTab::Save,
+        ];
+        for (tx, ty) in self.input.tap_events.clone() {
+            if back_button_rect().contains(tx, ty) {
+                self.audio.play_sfx(SfxKind::Cancel);
+                self.state = ScreenState::MainMenu;
+                return;
+            }
+            for (i, tab) in tabs.iter().enumerate() {
+                if option_tab_rect(i).contains(tx, ty) {
+                    self.options_tab = *tab;
+                    self.reset_confirm_armed = false;
+                    self.audio.play_sfx(SfxKind::Scroll);
+                    return;
+                }
+            }
+
+            let mut changed = false;
+            match self.options_tab {
+                OptionsTab::Prefs => {
+                    for i in 0..7 {
+                        if option_row_rect(i).contains(tx, ty) {
+                            match i {
+                                0 => self.save.settings.downscroll = !self.save.settings.downscroll,
+                                1 => self.save.settings.ghost_tapping = !self.save.settings.ghost_tapping,
+                                2 => self.save.settings.botplay = !self.save.settings.botplay,
+                                3 => self.save.settings.flashing_lights = !self.save.settings.flashing_lights,
+                                4 => self.save.settings.note_splashes = !self.save.settings.note_splashes,
+                                5 => self.save.settings.auto_pause = !self.save.settings.auto_pause,
+                                6 => self.save.settings.naughtyness = !self.save.settings.naughtyness,
+                                _ => {}
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+                OptionsTab::Controls => {
+                    for i in 0..4 {
+                        if option_row_rect(i).contains(tx, ty) {
+                            match i {
+                                0 => self.save.settings.touch.mode = self.save.settings.touch.mode.next(),
+                                1 => {
+                                    self.save.settings.touch.scale = if self.save.settings.touch.scale >= 1.35 {
+                                        0.75
+                                    } else {
+                                        (self.save.settings.touch.scale + 0.15).min(1.40)
+                                    };
+                                }
+                                2 => {
+                                    self.save.settings.touch.opacity = if self.save.settings.touch.opacity >= 0.85 {
+                                        0.25
+                                    } else {
+                                        (self.save.settings.touch.opacity + 0.15).min(0.90)
+                                    };
+                                }
+                                3 => {
+                                    self.save.settings.framerate_cap = match self.save.settings.framerate_cap {
+                                        60 => 90,
+                                        90 => 120,
+                                        120 => 0,
+                                        _ => 60,
+                                    };
+                                }
+                                _ => {}
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+                OptionsTab::Audio => {
+                    for i in 0..6 {
+                        if option_row_rect(i).contains(tx, ty) {
+                            match i {
+                                0 => self.save.settings.scoring_system = self.save.settings.scoring_system.next(),
+                                1 => {
+                                    self.save.settings.scroll_speed_override = match self.save.settings.scroll_speed_override as i32 {
+                                        0 => 2.0,
+                                        2 => 2.5,
+                                        _ => if self.save.settings.scroll_speed_override < 3.4 { 3.5 } else { 0.0 },
+                                    };
+                                }
+                                2 => {
+                                    self.save.settings.audio_offset_ms = match self.save.settings.audio_offset_ms {
+                                        -25 => 0,
+                                        0 => 25,
+                                        25 => 50,
+                                        50 => -50,
+                                        _ => -25,
+                                    };
+                                }
+                                3 => self.save.settings.master_volume = step_vol(self.save.settings.master_volume),
+                                4 => self.save.settings.inst_volume = step_vol(self.save.settings.inst_volume),
+                                5 => self.save.settings.voices_volume = step_vol(self.save.settings.voices_volume),
+                                _ => {}
+                            }
+                            self.audio.set_volumes(
+                                self.save.settings.master_volume,
+                                self.save.settings.inst_volume,
+                                self.save.settings.voices_volume,
+                            );
+                            changed = true;
+                        }
+                    }
+                }
+                OptionsTab::Save => {
+                    if option_row_rect(0).contains(tx, ty) {
+                        if self.reset_confirm_armed {
+                            self.save.reset_all();
+                            self.reset_confirm_armed = false;
+                            self.banner("SAVE DATA RESET");
+                            changed = true;
+                        } else {
+                            self.reset_confirm_armed = true;
+                            self.banner("TAP AGAIN TO CONFIRM RESET");
+                        }
+                    }
+                }
+            }
+            if changed {
+                self.persist_save();
+                self.audio.play_sfx(SfxKind::Scroll);
+            }
+        }
+    }
+
+    pub fn render(&mut self) {
+        let stage_bg = BUILTIN_STAGES[self.stage_index % BUILTIN_STAGES.len()].1;
+        self.renderer.begin(if self.state == ScreenState::Play { stage_bg } else { UI_BG });
+        match self.state {
+            ScreenState::Title => self.render_title(),
+            ScreenState::MainMenu => self.render_main_menu(),
+            ScreenState::StoryMode => self.render_story_mode(),
+            ScreenState::Freeplay => self.render_freeplay(),
+            ScreenState::CharacterSelect => self.render_char_select(),
+            ScreenState::Play => self.render_play(),
+            ScreenState::Result => self.render_result(),
+            ScreenState::Mods => self.render_mods(),
+            ScreenState::Options => self.render_options(),
+        }
+        if let Some((msg, _)) = &self.status_banner {
+            self.renderer.draw_rect(380.0, 20.0, 520.0, 42.0, UI_SURFACE_ALT);
+            self.renderer.draw_rect_outline(380.0, 20.0, 520.0, 42.0, 2.0, UI_ACCENT);
+            self.renderer.draw_text_centered(msg, DESIGN_WIDTH * 0.5, 32.0, 2.4, UI_TEXT);
+        }
+    }
+
+    fn render_title(&mut self) {
+        let r = &mut self.renderer;
+        for gx in (0..1280).step_by(80) {
+            r.draw_rect(gx as f32, 0.0, 1.0, DESIGN_HEIGHT, [0.12, 0.15, 0.20, 0.45]);
+        }
+        r.draw_rect(0.0, 0.0, DESIGN_WIDTH, 6.0, UI_ACCENT);
+        let start_x = DESIGN_WIDTH * 0.5 - 92.0 * 1.5;
+        for lane in 0..NUM_LANES {
+            let bop = if lane == (self.conductor.current_beat.max(0) as usize % 4) { 10.0 * self.beat_bop } else { 0.0 };
+            r.draw_arrow(start_x + lane as f32 * 92.0, 220.0 - bop, 64.0, lane as u8, COLOR_NOTES[lane], [0.02, 0.03, 0.04, 1.0]);
+        }
+        r.draw_text_centered(ENGINE_NAME, DESIGN_WIDTH * 0.5, 300.0, 9.0, UI_TEXT);
+        r.draw_text_centered(&format!("PURE RUST  /  {}  /  GMOD V1", TARGET_API_LABEL), DESIGN_WIDTH * 0.5, 390.0, 2.6, UI_ACCENT);
+        let pulse = 0.65 + 0.35 * (self.elapsed_sec * 3.0).sin() as f32;
+        r.draw_rect(420.0, 492.0, 440.0, 62.0, UI_SURFACE);
+        r.draw_rect_outline(420.0, 492.0, 440.0, 62.0, 2.0, [UI_ACCENT[0], UI_ACCENT[1], UI_ACCENT[2], pulse]);
+        r.draw_text_centered("TAP TO START", DESIGN_WIDTH * 0.5, 512.0, 3.4, UI_TEXT);
+        r.draw_text_centered(&format!("V{}  |  FULL TOUCH MOBILE CONTROLS", ENGINE_VERSION), DESIGN_WIDTH * 0.5, 668.0, 2.0, UI_TEXT_MUTED);
+    }
+
+    fn render_main_menu(&mut self) {
+        let r = &mut self.renderer;
+        r.draw_rect(0.0, 0.0, DESIGN_WIDTH, 6.0, UI_ACCENT);
+        r.draw_text(ENGINE_NAME, 56.0, 42.0, 5.2, UI_TEXT);
+        r.draw_text(&format!("{}  |  {} SONGS  |  SAVE ACTIVE", TARGET_API_LABEL, self.mod_manager.songs.len()), 56.0, 92.0, 2.1, UI_TEXT_MUTED);
+        for (i, label) in MENU_ITEMS.iter().enumerate() {
+            let rect = menu_button_rect(i);
+            let sel = i == self.menu_index;
+            r.draw_rect(rect.x, rect.y, rect.w, rect.h, if sel { UI_SURFACE_ALT } else { UI_SURFACE });
+            r.draw_rect_outline(rect.x, rect.y, rect.w, rect.h, 2.0, if sel { UI_ACCENT } else { UI_BORDER });
+            if sel {
+                r.draw_rect(rect.x, rect.y, 8.0, rect.h, UI_ACCENT);
+            }
+            r.draw_text(label, rect.x + 32.0, rect.y + 20.0, 3.6, UI_TEXT);
+        }
+        r.draw_rect(640.0, 156.0, 584.0, 420.0, UI_SURFACE);
+        r.draw_rect_outline(640.0, 156.0, 584.0, 420.0, 2.0, UI_BORDER);
+        r.draw_text("ENGINE STATUS", 674.0, 192.0, 3.0, UI_ACCENT);
+        r.draw_text("RENDERER: OPENGL ES 3.0 + TEXTURE ATLAS", 674.0, 246.0, 2.0, UI_TEXT);
+        r.draw_text("AUDIO: AAUDIO DUAL VOICES + SFX MIXER", 674.0, 282.0, 2.0, UI_TEXT);
+        r.draw_text("SAVE: PERSISTENT JSON (GLES_SAVE.JSON)", 674.0, 318.0, 2.0, UI_TEXT);
+        r.draw_text(&format!("DOWNSCROLL: {} (1-TAP IN OPTIONS)", on_off(self.save.settings.downscroll)), 674.0, 354.0, 2.0, UI_ACCENT);
+        r.draw_text(&format!("CONTROLS: {}", self.save.settings.touch.mode.label()), 674.0, 390.0, 2.0, UI_TEXT);
+        r.draw_text(&format!("SCORING: {}", self.save.settings.scoring_system.label()), 674.0, 426.0, 2.0, UI_TEXT);
+        r.draw_text(&format!("MODS LOADED: {}", self.mod_manager.mods.len()), 674.0, 462.0, 2.0, UI_TEXT_MUTED);
+        r.draw_text("NO KEYBOARD NEEDED ON ANDROID", 674.0, 514.0, 2.1, UI_TEXT);
+    }
+
+    fn render_story_mode(&mut self) {
+        let r = &mut self.renderer;
+        render_header(r, "STORY MODE");
+        r.draw_rect(80.0, 180.0, 1120.0, 160.0, UI_SURFACE_ALT);
+        r.draw_rect_outline(80.0, 180.0, 1120.0, 160.0, 2.0, UI_ACCENT);
+        r.draw_text("WEEK 1  -  GLES ENGINE SHOWCASE", 120.0, 218.0, 3.8, UI_TEXT);
+        r.draw_text(&format!("{} TRACKS  |  DIFFICULTY: {}  |  TAP TO PLAY", self.mod_manager.songs.len(), DIFFS[self.diff_index].to_uppercase()), 120.0, 276.0, 2.2, UI_TEXT_MUTED);
+    }
+
+    fn render_freeplay(&mut self) {
+        let r = &mut self.renderer;
+        render_header(r, "FREEPLAY");
+        for (d, name) in DIFFS.iter().enumerate() {
+            let dr = Rect { x: 820.0 + d as f32 * 140.0, y: 24.0, w: 126.0, h: 44.0 };
+            let active = d == self.diff_index;
+            r.draw_rect(dr.x, dr.y, dr.w, dr.h, if active { UI_SURFACE_ALT } else { UI_SURFACE });
+            r.draw_rect_outline(dr.x, dr.y, dr.w, dr.h, 2.0, if active { UI_ACCENT } else { UI_BORDER });
+            r.draw_text_centered(&name.to_uppercase(), dr.x + dr.w * 0.5, dr.y + 15.0, 2.0, if active { UI_ACCENT } else { UI_TEXT });
+        }
+        let active_diff = DIFFS[self.diff_index];
+        for (i, song) in self.mod_manager.songs.iter().take(6).enumerate() {
+            let rect = list_row_rect(i);
+            let sel = i == self.song_index;
+            r.draw_rect(rect.x, rect.y, rect.w, rect.h, if sel { UI_SURFACE_ALT } else { UI_SURFACE });
+            r.draw_rect_outline(rect.x, rect.y, rect.w, rect.h, 2.0, if sel { UI_ACCENT } else { UI_BORDER });
+            r.draw_text(&song.title, rect.x + 24.0, rect.y + 18.0, 3.0, UI_TEXT);
+            let hs = self.save.get_score(&song.id, active_diff);
+            let hs_txt = hs.map(|s| format!("BEST {} ({})", s.score, s.rank)).unwrap_or_else(|| "NO SCORE".into());
+            r.draw_text(&format!("{}  |  {:.0} BPM  |  {}  |  {}", song.artist, song.initial_bpm(), hs_txt, song.mod_id), rect.x + 24.0, rect.y + 48.0, 1.9, UI_TEXT_MUTED);
+            r.draw_text("PLAY >", rect.x + rect.w - 130.0, rect.y + 26.0, 2.6, UI_ACCENT);
+        }
+    }
+
+    fn render_char_select(&mut self) {
+        let r = &mut self.renderer;
+        render_header(r, "CHARACTERS & STAGES");
+        r.draw_text("PLAYER CHARACTER", 70.0, 114.0, 2.4, UI_TEXT_MUTED);
+        for (i, (name, col)) in BUILTIN_CHARS.iter().enumerate() {
+            let x = 70.0 + i as f32 * 386.0;
+            let sel = i == self.char_index;
+            r.draw_rect(x, 150.0, 356.0, 210.0, if sel { UI_SURFACE_ALT } else { UI_SURFACE });
+            r.draw_rect_outline(x, 150.0, 356.0, 210.0, 2.0, if sel { UI_ACCENT } else { UI_BORDER });
+            r.draw_character_silhouette(x + 178.0, 315.0, 0.9, *col, -1, self.beat_bop);
+            r.draw_text_centered(name, x + 178.0, 326.0, 2.1, UI_TEXT);
+        }
+        r.draw_text("STAGE BACKGROUND", 70.0, 404.0, 2.4, UI_TEXT_MUTED);
+        for (i, (name, col)) in BUILTIN_STAGES.iter().enumerate() {
+            let x = 70.0 + i as f32 * 386.0;
+            let sel = i == self.stage_index;
+            r.draw_rect(x, 440.0, 356.0, 170.0, *col);
+            r.draw_rect_outline(x, 440.0, 356.0, 170.0, 3.0, if sel { UI_ACCENT } else { UI_BORDER });
+            r.draw_text_centered(name, x + 178.0, 514.0, 2.4, UI_TEXT);
+        }
+    }
+
+    fn render_play(&mut self) {
+        let downscroll = self.save.settings.downscroll;
+        let receptor_y = if downscroll { 560.0 } else { 118.0 };
+        let opp_start_x = 152.0;
+        let plr_start_x = 772.0;
+        let lane_step = 104.0;
+        let arrow_size = 78.0;
+        let song_t = self.conductor.effective_position();
+        let speed = if let Some(song) = &self.active_song {
+            if self.save.settings.scroll_speed_override > 0.1 {
+                self.save.settings.scroll_speed_override
+            } else {
+                song.scroll_speed
+            }
+        } else {
+            2.4
+        };
+        let px_per_ms = 0.45 * speed;
+
+        // Subtle stage floor & characters
+        self.renderer.draw_rect(0.0, 560.0, DESIGN_WIDTH, 160.0, [0.09, 0.11, 0.15, 0.55]);
+        let plr_accent = BUILTIN_CHARS[self.char_index % BUILTIN_CHARS.len()].1;
+        self.renderer.draw_character_silhouette(310.0, 590.0, 1.0, [0.92, 0.24, 0.30, 1.0], self.opp_pose.0, self.beat_bop);
+        self.renderer.draw_character_silhouette(930.0, 590.0, 1.0, plr_accent, self.player_pose.0, self.beat_bop);
+
+        // Lane rails
+        for base in [opp_start_x, plr_start_x] {
+            self.renderer.draw_rect(base - 64.0, 0.0, lane_step * 3.0 + 128.0, DESIGN_HEIGHT, [0.06, 0.08, 0.11, 0.58]);
+        }
+
+        // Touch overlay
+        let zones = compute_touch_zones(&self.save.settings.touch);
+        match self.save.settings.touch.mode {
+            TouchLayoutMode::Hitbox4Lane => {
+                for (i, z) in zones.iter().enumerate() {
+                    if self.input.lane_held[i] {
+                        self.renderer.draw_rect(z.x, z.y, z.w, z.h, [COLOR_NOTES[i][0], COLOR_NOTES[i][1], COLOR_NOTES[i][2], 0.10]);
+                    }
+                    self.renderer.draw_rect(z.x, 0.0, 1.0, DESIGN_HEIGHT, [0.22, 0.26, 0.34, 0.25]);
+                }
+            }
+            TouchLayoutMode::ArrowsBottom | TouchLayoutMode::VirtualButtons => {
+                let op = self.save.settings.touch.opacity.clamp(0.15, 0.95);
+                for (i, z) in zones.iter().enumerate() {
+                    let active = self.input.lane_held[i];
+                    let alpha = if active { (op + 0.3).min(0.95) } else { op * 0.55 };
+                    self.renderer.draw_rect(z.x, z.y, z.w, z.h, [COLOR_NOTES[i][0], COLOR_NOTES[i][1], COLOR_NOTES[i][2], alpha * 0.32]);
+                    self.renderer.draw_rect_outline(z.x, z.y, z.w, z.h, 3.0, [COLOR_NOTES[i][0], COLOR_NOTES[i][1], COLOR_NOTES[i][2], alpha]);
+                    self.renderer.draw_arrow(z.x + z.w * 0.5, z.y + z.h * 0.5, z.w * 0.44, i as u8, [COLOR_NOTES[i][0], COLOR_NOTES[i][1], COLOR_NOTES[i][2], alpha], [0.02, 0.03, 0.04, alpha]);
+                }
+            }
+        }
+
+        // Receptors
+        for lane in 0..NUM_LANES {
+            self.renderer.draw_arrow(opp_start_x + lane as f32 * lane_step, receptor_y, arrow_size, lane as u8, [0.24, 0.27, 0.34, 0.85], [0.08, 0.09, 0.12, 1.0]);
+            let flash = self.receptor_flash[lane];
+            let p_fill = [
+                0.24 + (COLOR_NOTES[lane][0] - 0.24) * flash,
+                0.27 + (COLOR_NOTES[lane][1] - 0.27) * flash,
+                0.34 + (COLOR_NOTES[lane][2] - 0.34) * flash,
+                1.0,
+            ];
+            self.renderer.draw_arrow(plr_start_x + lane as f32 * lane_step, receptor_y, arrow_size + flash * 8.0, lane as u8, p_fill, [0.05, 0.06, 0.08, 1.0]);
+        }
+
+        // Notes & sustains
+        if let Some(song) = &self.active_song {
+            for n in &song.notes {
+                if n.hit && !n.holding {
+                    continue;
+                }
+                let base_x = if n.is_player { plr_start_x } else { opp_start_x };
+                let cx = base_x + (n.lane as f32) * lane_step;
+                let dt_ms = n.time_ms - song_t;
+                let y = if downscroll { receptor_y - (dt_ms as f32) * px_per_ms } else { receptor_y + (dt_ms as f32) * px_per_ms };
+                if y < -140.0 || y > DESIGN_HEIGHT + 240.0 {
+                    continue;
+                }
+                let c = COLOR_NOTES[(n.lane as usize) % NUM_LANES];
+                if n.length_ms > 0.0 {
+                    let rem_ms = (n.length_ms - n.hold_progress_ms).max(0.0);
+                    let trail_h = (rem_ms as f32) * px_per_ms;
+                    let start_y = if n.holding { receptor_y } else { y };
+                    let trail_y = if downscroll { start_y - trail_h } else { start_y };
+                    self.renderer.draw_rect(cx - 12.0, trail_y, 24.0, trail_h, [c[0], c[1], c[2], 0.65]);
+                }
+                if !n.hit {
+                    self.renderer.draw_arrow(cx, y, arrow_size, n.lane, c, [0.02, 0.03, 0.04, 1.0]);
+                }
+            }
+        }
+
+        // Note splash particles
+        for p in &self.flashes {
+            let mut c = p.color;
+            c[3] = p.life.clamp(0.0, 1.0);
+            let s = 12.0 * p.life.max(0.2);
+            self.renderer.draw_rect(p.x - s * 0.5, p.y - s * 0.5, s, s, c);
+        }
+
+        // Countdown banner
+        if self.countdown_step >= 0 {
+            let lbl = match self.countdown_step {
+                3 => "3",
+                2 => "2",
+                1 => "1",
+                _ => "GO!",
+            };
+            self.renderer.draw_text_centered(lbl, DESIGN_WIDTH * 0.5, 290.0, 11.0, UI_ACCENT);
+        } else if let Some((j, t, ms)) = self.last_judgement {
+            let alpha = (t / 0.60).clamp(0.0, 1.0);
+            let mut jc = j.color();
+            jc[3] = alpha;
+            self.renderer.draw_text_centered(j.label(), DESIGN_WIDTH * 0.5, 290.0, 5.2, jc);
+            self.renderer.draw_text_centered(&format!("{} MS", ms), DESIGN_WIDTH * 0.5, 340.0, 2.0, [UI_TEXT_MUTED[0], UI_TEXT_MUTED[1], UI_TEXT_MUTED[2], alpha]);
+            if self.tally.combo > 0 {
+                self.renderer.draw_text_centered(&format!("{}", self.tally.combo), DESIGN_WIDTH * 0.5, 366.0, 4.2, [UI_TEXT[0], UI_TEXT[1], UI_TEXT[2], alpha]);
+            }
+        }
+
+        // Health bar + beat-bopping icons
+        let hb_w = 560.0;
+        let hb_h = 18.0;
+        let hb_x = (DESIGN_WIDTH - hb_w) * 0.5;
+        let hb_y = if downscroll { 48.0 } else { 646.0 };
+        let ratio = (self.health / HEALTH_MAX).clamp(0.0, 1.0);
+        let split_x = hb_x + hb_w * (1.0 - ratio);
+        self.renderer.draw_rect(hb_x - 3.0, hb_y - 3.0, hb_w + 6.0, hb_h + 6.0, UI_SURFACE);
+        self.renderer.draw_rect(hb_x, hb_y, hb_w * (1.0 - ratio), hb_h, COLOR_HEALTH_RED);
+        self.renderer.draw_rect(split_x, hb_y, hb_w * ratio, hb_h, COLOR_HEALTH_GREEN);
+        let icon_s = 28.0 + self.beat_bop * 8.0;
+        self.renderer.draw_rect(split_x - icon_s - 4.0, hb_y + hb_h * 0.5 - icon_s * 0.5, icon_s, icon_s, COLOR_HEALTH_RED);
+        self.renderer.draw_rect(split_x + 4.0, hb_y + hb_h * 0.5 - icon_s * 0.5, icon_s, icon_s, plr_accent);
+
+        let hud = format!(
+            "SCORE {}  |  MISS {}  |  ACC {:.1}%  |  RANK {}{}",
+            self.tally.score,
+            self.tally.missed,
+            self.tally.accuracy_percent(),
+            self.tally.rank_letter(),
+            if self.save.settings.botplay { "  |  BOTPLAY" } else { "" }
+        );
+        self.renderer.draw_text_centered(&hud, DESIGN_WIDTH * 0.5, hb_y + 28.0, 2.1, UI_TEXT);
+
+        if self.flash_alpha > 0.01 {
+            self.renderer.draw_rect(0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [0.92, 0.22, 0.30, self.flash_alpha]);
+        }
+
+        // Pause button
+        self.renderer.draw_rect(DESIGN_WIDTH - 124.0, 18.0, 102.0, 42.0, UI_SURFACE);
+        self.renderer.draw_rect_outline(DESIGN_WIDTH - 124.0, 18.0, 102.0, 42.0, 2.0, UI_BORDER);
+        self.renderer.draw_text_centered("PAUSE", DESIGN_WIDTH - 73.0, 31.0, 2.2, UI_TEXT);
+
+        if self.paused {
+            self.renderer.draw_rect(0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [0.02, 0.03, 0.05, 0.80]);
+            self.renderer.draw_text_centered("PAUSED", DESIGN_WIDTH * 0.5, 160.0, 6.0, UI_TEXT);
+            let btns = [
+                "RESUME",
+                "RESTART",
+                if self.save.settings.downscroll { "DOWNSCROLL: ON" } else { "DOWNSCROLL: OFF" },
+                if self.save.settings.botplay { "BOTPLAY: ON" } else { "BOTPLAY: OFF" },
+                "EXIT TO FREEPLAY",
+            ];
+            for (i, label) in btns.iter().enumerate() {
+                let y = 240.0 + i as f32 * 68.0;
+                self.renderer.draw_rect(460.0, y, 360.0, 54.0, UI_SURFACE_ALT);
+                self.renderer.draw_rect_outline(460.0, y, 360.0, 54.0, 2.0, if i == 0 { UI_ACCENT } else { UI_BORDER });
+                self.renderer.draw_text_centered(label, DESIGN_WIDTH * 0.5, y + 18.0, 2.4, UI_TEXT);
+            }
+        }
+    }
+
+    fn render_result(&mut self) {
+        let r = &mut self.renderer;
+        r.draw_rect(0.0, 0.0, DESIGN_WIDTH, 6.0, UI_ACCENT);
+        r.draw_text_centered(if self.new_highscore { "NEW HIGHSCORE!" } else { "RESULTS" }, DESIGN_WIDTH * 0.5, 72.0, 5.4, if self.new_highscore { UI_ACCENT } else { UI_TEXT });
+        r.draw_rect(310.0, 150.0, 660.0, 356.0, UI_SURFACE);
+        r.draw_rect_outline(310.0, 150.0, 660.0, 356.0, 2.0, UI_BORDER);
+        r.draw_text_centered(self.tally.rank_letter(), 460.0, 238.0, 16.0, UI_ACCENT);
+        r.draw_text(&format!("SCORE:     {}", self.tally.score), 610.0, 200.0, 2.8, UI_TEXT);
+        r.draw_text(&format!("ACCURACY:  {:.2}%", self.tally.accuracy_percent()), 610.0, 240.0, 2.8, UI_TEXT);
+        r.draw_text(&format!("MAX COMBO: {}", self.tally.max_combo), 610.0, 280.0, 2.8, UI_TEXT);
+        r.draw_text(&format!("SICK: {}", self.tally.sick), 610.0, 336.0, 2.3, Judgement::Sick.color());
+        r.draw_text(&format!("GOOD: {}", self.tally.good), 780.0, 336.0, 2.3, Judgement::Good.color());
+        r.draw_text(&format!("BAD:  {}", self.tally.bad), 610.0, 376.0, 2.3, Judgement::Bad.color());
+        r.draw_text(&format!("SHIT: {}", self.tally.shit), 780.0, 376.0, 2.3, Judgement::Shit.color());
+        r.draw_text(&format!("MISS: {}", self.tally.missed), 610.0, 416.0, 2.3, Judgement::Miss.color());
+        r.draw_rect(410.0, 540.0, 220.0, 58.0, UI_SURFACE_ALT);
+        r.draw_rect_outline(410.0, 540.0, 220.0, 58.0, 2.0, UI_ACCENT);
+        r.draw_text_centered("RETRY", 520.0, 560.0, 2.8, UI_TEXT);
+        r.draw_rect(650.0, 540.0, 220.0, 58.0, UI_SURFACE);
+        r.draw_rect_outline(650.0, 540.0, 220.0, 58.0, 2.0, UI_BORDER);
+        r.draw_text_centered("FREEPLAY", 760.0, 560.0, 2.8, UI_TEXT);
+    }
+
+    fn render_mods(&mut self) {
+        let r = &mut self.renderer;
+        render_header(r, "MODS (GMOD V1)");
+        r.draw_rect(DESIGN_WIDTH - 220.0, 24.0, 186.0, 46.0, UI_SURFACE_ALT);
+        r.draw_rect_outline(DESIGN_WIDTH - 220.0, 24.0, 186.0, 46.0, 2.0, UI_ACCENT);
+        r.draw_text_centered("RESCAN", DESIGN_WIDTH - 127.0, 39.0, 2.4, UI_TEXT);
+        if self.mod_manager.mods.is_empty() {
+            r.draw_rect(120.0, 150.0, 1040.0, 210.0, UI_SURFACE);
+            r.draw_rect_outline(120.0, 150.0, 1040.0, 210.0, 2.0, UI_BORDER);
+            r.draw_text_centered("NO EXTERNAL MODS FOUND", DESIGN_WIDTH * 0.5, 200.0, 3.4, UI_TEXT);
+            r.draw_text_centered("DROP GMOD FOLDERS INTO /ANDROID/DATA/COM.GLESENGINE.FNF/FILES/MODS/", DESIGN_WIDTH * 0.5, 258.0, 2.0, UI_TEXT_MUTED);
+            r.draw_text_centered("SUPPORTS MOD.GMOD.JSON & V-SLICE _POLYMOD_META.JSON", DESIGN_WIDTH * 0.5, 296.0, 2.0, UI_ACCENT);
+            return;
+        }
+        for (i, m) in self.mod_manager.mods.iter().take(6).enumerate() {
+            let rect = list_row_rect(i);
+            let on = m.manifest.enabled;
+            r.draw_rect(rect.x, rect.y, rect.w, rect.h, if on { UI_SURFACE_ALT } else { UI_SURFACE });
+            r.draw_rect_outline(rect.x, rect.y, rect.w, rect.h, 2.0, if on { UI_ACCENT } else { UI_BORDER });
+            r.draw_text(&m.manifest.name, rect.x + 24.0, rect.y + 18.0, 3.0, UI_TEXT);
+            r.draw_text(&format!("V{}  |  {}  |  {} SONGS  |  BY {}", m.manifest.version, m.format_label, m.song_count, m.manifest.author), rect.x + 24.0, rect.y + 48.0, 1.9, UI_TEXT_MUTED);
+            r.draw_text(if on { "ENABLED" } else { "DISABLED" }, rect.x + rect.w - 160.0, rect.y + 28.0, 2.4, if on { UI_ACCENT } else { UI_TEXT_MUTED });
+        }
+    }
+
+    fn render_options(&mut self) {
+        let r = &mut self.renderer;
+        render_header(r, "OPTIONS (TOUCH READY)");
+        let tab_names = ["PREFS", "CONTROLS", "AUDIO", "SAVE"];
+        let tabs = [OptionsTab::Prefs, OptionsTab::Controls, OptionsTab::Audio, OptionsTab::Save];
+        for (i, (label, tab)) in tab_names.iter().zip(tabs.iter()).enumerate() {
+            let tr = option_tab_rect(i);
+            let active = self.options_tab == *tab;
+            r.draw_rect(tr.x, tr.y, tr.w, tr.h, if active { UI_SURFACE_ALT } else { UI_SURFACE });
+            r.draw_rect_outline(tr.x, tr.y, tr.w, tr.h, 2.0, if active { UI_ACCENT } else { UI_BORDER });
+            r.draw_text_centered(label, tr.x + tr.w * 0.5, tr.y + 16.0, 2.3, if active { UI_ACCENT } else { UI_TEXT });
+        }
+
+        let rows: Vec<(&str, String)> = match self.options_tab {
+            OptionsTab::Prefs => vec![
+                ("DOWNSCROLL (NO KEYBOARD NEEDED)", on_off(self.save.settings.downscroll)),
+                ("GHOST TAPPING", on_off(self.save.settings.ghost_tapping)),
+                ("BOTPLAY", on_off(self.save.settings.botplay)),
+                ("FLASHING LIGHTS", on_off(self.save.settings.flashing_lights)),
+                ("NOTE SPLASHES", on_off(self.save.settings.note_splashes)),
+                ("AUTO PAUSE", on_off(self.save.settings.auto_pause)),
+                ("NAUGHTYNESS", on_off(self.save.settings.naughtyness)),
+            ],
+            OptionsTab::Controls => vec![
+                ("CONTROLS SCHEME", self.save.settings.touch.mode.label().to_string()),
+                ("BUTTON SCALE", format!("{:.0}%", self.save.settings.touch.scale * 100.0)),
+                ("BUTTON OPACITY", format!("{:.0}%", self.save.settings.touch.opacity * 100.0)),
+                ("FRAMERATE CAP", if self.save.settings.framerate_cap == 0 { "UNLOCKED".into() } else { format!("{} FPS", self.save.settings.framerate_cap) }),
+            ],
+            OptionsTab::Audio => vec![
+                ("SCORING SYSTEM", self.save.settings.scoring_system.label().to_string()),
+                ("SCROLL SPEED", if self.save.settings.scroll_speed_override <= 0.1 { "CHART DEFAULT".into() } else { format!("{:.1}X", self.save.settings.scroll_speed_override) }),
+                ("AUDIO OFFSET", format!("{} MS", self.save.settings.audio_offset_ms)),
+                ("MASTER VOLUME", format!("{:.0}%", self.save.settings.master_volume * 100.0)),
+                ("INST VOLUME", format!("{:.0}%", self.save.settings.inst_volume * 100.0)),
+                ("VOICES VOLUME", format!("{:.0}%", self.save.settings.voices_volume * 100.0)),
+            ],
+            OptionsTab::Save => vec![
+                (
+                    if self.reset_confirm_armed { "TAP AGAIN TO ERASE ALL SAVED SCORES" } else { "RESET ALL SAVE DATA & HIGHSCORES" },
+                    format!("{} SCORES", self.save.highscores.len()),
+                ),
+            ],
+        };
+
+        for (i, (label, val)) in rows.iter().enumerate() {
+            let rect = option_row_rect(i);
+            r.draw_rect(rect.x, rect.y, rect.w, rect.h, UI_SURFACE);
+            r.draw_rect_outline(rect.x, rect.y, rect.w, rect.h, 2.0, UI_BORDER);
+            r.draw_text(label, rect.x + 22.0, rect.y + 18.0, 2.3, UI_TEXT);
+            r.draw_text(val, rect.x + rect.w - 280.0, rect.y + 18.0, 2.3, UI_ACCENT);
+        }
+
+        // Live touch layout preview in Controls tab using exact same compute_touch_zones formula
+        if self.options_tab == OptionsTab::Controls {
+            let px = 320.0;
+            let py = 430.0;
+            let pw = 640.0;
+            let ph = 250.0;
+            r.draw_rect(px, py, pw, ph, [0.04, 0.05, 0.07, 0.95]);
+            r.draw_rect_outline(px, py, pw, ph, 2.0, UI_ACCENT);
+            r.draw_text_centered("LIVE TOUCH PREVIEW (1:1 IN-GAME SCALE)", DESIGN_WIDTH * 0.5, py + 10.0, 1.8, UI_TEXT_MUTED);
+            let zones = compute_touch_zones(&self.save.settings.touch);
+            let sx = pw / DESIGN_WIDTH;
+            let sy = (ph - 30.0) / DESIGN_HEIGHT;
+            let op = self.save.settings.touch.opacity.clamp(0.15, 0.95);
+            for (i, z) in zones.iter().enumerate() {
+                r.draw_rect(px + z.x * sx, py + 26.0 + z.y * sy, z.w * sx, z.h * sy, [COLOR_NOTES[i][0], COLOR_NOTES[i][1], COLOR_NOTES[i][2], op * 0.35]);
+                r.draw_rect_outline(px + z.x * sx, py + 26.0 + z.y * sy, z.w * sx, z.h * sy, 2.0, [COLOR_NOTES[i][0], COLOR_NOTES[i][1], COLOR_NOTES[i][2], op]);
+            }
+        }
+    }
+}
+
+fn step_vol(v: f32) -> f32 {
+    if v >= 0.95 { 0.25 } else { (v + 0.25).min(1.0) }
+}
+
+fn on_off(b: bool) -> String {
+    if b { "ON".into() } else { "OFF".into() }
+}
+
+fn render_header(r: &mut BatchRenderer, title: &str) {
+    r.draw_rect(0.0, 0.0, DESIGN_WIDTH, 6.0, UI_ACCENT);
+    let back = back_button_rect();
+    r.draw_rect(back.x, back.y, back.w, back.h, UI_SURFACE);
+    r.draw_rect_outline(back.x, back.y, back.w, back.h, 2.0, UI_BORDER);
+    r.draw_text_centered("< BACK", back.x + back.w * 0.5, back.y + 15.0, 2.3, UI_TEXT);
+    r.draw_text(title, 200.0, 32.0, 4.0, UI_TEXT);
+}
+
+fn back_button_rect() -> Rect {
+    Rect { x: 34.0, y: 24.0, w: 136.0, h: 46.0 }
+}
+
+fn menu_button_rect(i: usize) -> Rect {
+    Rect { x: 56.0, y: 156.0 + i as f32 * 88.0, w: 520.0, h: 70.0 }
+}
+
+fn list_row_rect(i: usize) -> Rect {
+    Rect { x: 56.0, y: 108.0 + i as f32 * 92.0, w: 1168.0, h: 76.0 }
+}
+
+fn option_tab_rect(i: usize) -> Rect {
+    Rect { x: 56.0 + i as f32 * 296.0, y: 92.0, w: 280.0, h: 48.0 }
+}
+
+fn option_row_rect(i: usize) -> Rect {
+    Rect { x: 56.0, y: 156.0 + i as f32 * 62.0, w: 1168.0, h: 52.0 }
+}
