@@ -35,12 +35,13 @@ jobs:
           haxelib --global run hmm install -q
       - name: Siapkan Lime
         run: |
+          git -C .haxelib/lime/git submodule update --init --recursive
+          (cd .haxelib/hxcpp/git/tools/hxcpp && haxe compile.hxml)
+          haxelib run lime rebuild linux -64
           haxelib run lime config ANDROID_SDK "$ANDROID_HOME"
           haxelib run lime config ANDROID_NDK_ROOT "$ANDROID_NDK_LATEST_HOME"
           haxelib run lime config JAVA_HOME "$JAVA_HOME"
           haxelib run lime config ANDROID_SETUP true
-          haxelib run lime rebuild hxcpp
-          haxelib run lime rebuild linux
           haxelib run lime rebuild android -release
       - name: Build APK
         run: |
