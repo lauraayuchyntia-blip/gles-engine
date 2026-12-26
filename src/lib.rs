@@ -232,7 +232,6 @@ mod android_entry {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::chart::{parse_gmod_song, parse_legacy_song, parse_vslice_song};
     use crate::core::conductor::Conductor;
     use crate::core::scoring::{judge_note, score_note, Judgement, ScoringSystem};

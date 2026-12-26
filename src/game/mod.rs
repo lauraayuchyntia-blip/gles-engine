@@ -1,8 +1,9 @@
-pub mod chart_editor;
 //! Full Gles Engine state machine rewritten from FunkinCrew/Funkin V-Slice.
-//! Includes: Title, MainMenu, StoryMode, Freeplay (with difficulty & saved highscores),
-//! CharacterSelect, Play (countdown, dual voices, splashes, character poses, health icons),
-//! Pause, Result, Mods (GMod v1 / V-Slice), and 100% Touch-Friendly Options (4 tabs).
+//! Fully wired: SpriteManager (PNG + Sparrow XML), DialogueState (`dialogue.json`),
+//! ScriptEngine (timed events / `.gscript`), ChartEditor (8-lane x 16-step touch grid),
+//! and `freakyMenu.ogg` looping menu music.
+
+pub mod chart_editor;
 
 use crate::audio::{AudioEngine, SfxKind};
 use crate::chart::LoadedSong;
@@ -16,12 +17,16 @@ use crate::core::constants::{
     UI_TEXT_MUTED,
 };
 use crate::core::scoring::{
-    hit_window_ms, judge_note, miss_score, score_note, Judgement, ScoreTally, ScoringSystem,
+    hit_window_ms, judge_note, miss_score, score_note, Judgement, ScoreTally,
 };
+use crate::cutscene::DialogueState;
+use crate::game::chart_editor::{ChartEditorState, EDITOR_LANES, EDITOR_STEPS};
 use crate::input::{compute_touch_zones, InputState, Rect, TouchLayoutMode};
 use crate::modding::ModManager;
+use crate::render::sprite_manager::SpriteManager;
 use crate::render::BatchRenderer;
 use crate::save::SaveData;
+use crate::scripting::{ScriptAction, ScriptEngine};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +36,7 @@ pub enum ScreenState {
     StoryMode,
     Freeplay,
     CharacterSelect,
+    ChartEditor,
     Play,
     Result,
     Mods,
@@ -64,7 +70,15 @@ pub struct Game {
     pub mod_manager: ModManager,
     pub audio: AudioEngine,
     pub renderer: BatchRenderer,
+    pub sprites: SpriteManager,
+    pub scripts: ScriptEngine,
+    pub dialogue: DialogueState,
+    pub editor: ChartEditorState,
     pub input: InputState,
+
+    // Menu music
+    menu_music_path: Option<PathBuf>,
+    menu_music_playing: bool,
 
     // Menu navigation
     pub menu_index: usize,
@@ -81,16 +95,19 @@ pub struct Game {
 
     // Active gameplay state
     pub active_song: Option<LoadedSong>,
+    pub script_scroll_speed: Option<f32>,
     pub tally: ScoreTally,
     pub health: f32,
     pub song_time_ms: f64,
-    pub countdown_step: i32, // 3, 2, 1, 0 (GO), -1 (done)
+    pub countdown_step: i32,
     pub last_judgement: Option<(Judgement, f32, i32)>,
     pub receptor_flash: [f32; NUM_LANES],
     pub player_pose: (i8, f32),
     pub opp_pose: (i8, f32),
     pub flashes: Vec<SplashParticle>,
     pub flash_alpha: f32,
+    pub flash_color: [f32; 3],
+    pub shake_intensity: f32,
     pub beat_bop: f32,
     pub elapsed_sec: f64,
     pub new_highscore: bool,
@@ -98,7 +115,14 @@ pub struct Game {
     pub status_banner: Option<(String, f32)>,
 }
 
-const MENU_ITEMS: [&str; 5] = ["STORY MODE", "FREEPLAY", "CHARACTERS", "MODS", "OPTIONS"];
+const MENU_ITEMS: [&str; 6] = [
+    "STORY MODE",
+    "FREEPLAY",
+    "CHARACTERS",
+    "CHART EDITOR",
+    "MODS",
+    "OPTIONS",
+];
 const DIFFS: [&str; 3] = ["easy", "normal", "hard"];
 const BUILTIN_CHARS: [(&str, [f32; 4]); 3] = [
     ("BF (CYAN)", [0.10, 0.78, 0.96, 1.0]),
@@ -120,6 +144,36 @@ impl Game {
                 m.manifest.enabled = enabled;
             }
         }
+
+        // Load bundled / mod Sparrow XML character atlases (PowerVR GE8320 safe)
+        let mut sprites = SpriteManager::new();
+        for m in &mod_manager.mods {
+            if !m.manifest.enabled {
+                continue;
+            }
+            let img_dir = m.root_dir.join("images");
+            sprites.load_sparrow_pair("bf", &img_dir.join("bf.png"), &img_dir.join("bf.xml"));
+            sprites.load_sparrow_pair("dad", &img_dir.join("dad.png"), &img_dir.join("dad.xml"));
+        }
+
+        // Locate freakyMenu.ogg from bundled fnf_official or any enabled mod
+        let mut menu_music_path: Option<PathBuf> = None;
+        for m in &mod_manager.mods {
+            if !m.manifest.enabled {
+                continue;
+            }
+            for rel in ["music/freakyMenu.ogg", "music/freakyMenu/freakyMenu.ogg"] {
+                let p = m.root_dir.join(rel);
+                if p.exists() {
+                    menu_music_path = Some(p);
+                    break;
+                }
+            }
+            if menu_music_path.is_some() {
+                break;
+            }
+        }
+
         let audio = AudioEngine::new();
         audio.set_volumes(
             save.settings.master_volume,
@@ -127,7 +181,7 @@ impl Game {
             save.settings.voices_volume,
         );
 
-        Self {
+        let mut game = Self {
             state: ScreenState::Title,
             paused: false,
             save_path,
@@ -136,7 +190,13 @@ impl Game {
             mod_manager,
             audio,
             renderer: BatchRenderer::new(),
+            sprites,
+            scripts: ScriptEngine::new(),
+            dialogue: DialogueState::default(),
+            editor: ChartEditorState::default(),
             input: InputState::default(),
+            menu_music_path,
+            menu_music_playing: false,
             menu_index: 0,
             song_index: 0,
             diff_index: 1,
@@ -147,6 +207,7 @@ impl Game {
             story_queue: Vec::new(),
             story_total_score: 0,
             active_song: None,
+            script_scroll_speed: None,
             tally: ScoreTally::default(),
             health: HEALTH_STARTING,
             song_time_ms: 0.0,
@@ -157,11 +218,26 @@ impl Game {
             opp_pose: (-1, 0.0),
             flashes: Vec::new(),
             flash_alpha: 0.0,
+            flash_color: [0.92, 0.22, 0.30],
+            shake_intensity: 0.0,
             beat_bop: 0.0,
             elapsed_sec: 0.0,
             new_highscore: false,
             reset_confirm_armed: false,
             status_banner: None,
+        };
+        game.ensure_menu_music();
+        game
+    }
+
+    pub fn ensure_menu_music(&mut self) {
+        if self.menu_music_playing {
+            return;
+        }
+        if let Some(path) = self.menu_music_path.clone() {
+            if self.audio.load_menu_music(&path) {
+                self.menu_music_playing = true;
+            }
         }
     }
 
@@ -178,6 +254,15 @@ impl Game {
         self.elapsed_sec += dt as f64;
         self.beat_bop = (self.beat_bop - dt * 4.5).max(0.0);
         self.flash_alpha = (self.flash_alpha - dt * 3.0).max(0.0);
+        self.shake_intensity = (self.shake_intensity - dt * 24.0).max(0.0);
+
+        if self.shake_intensity > 0.05 {
+            self.renderer.shake_x = (self.elapsed_sec * 97.0).sin() as f32 * self.shake_intensity;
+            self.renderer.shake_y = (self.elapsed_sec * 113.0).cos() as f32 * self.shake_intensity;
+        } else {
+            self.renderer.shake_x = 0.0;
+            self.renderer.shake_y = 0.0;
+        }
 
         for f in &mut self.receptor_flash {
             *f = (*f - dt * 5.5).max(0.0);
@@ -219,6 +304,7 @@ impl Game {
             ScreenState::StoryMode => self.update_story_mode(),
             ScreenState::Freeplay => self.update_freeplay(),
             ScreenState::CharacterSelect => self.update_char_select(),
+            ScreenState::ChartEditor => self.update_chart_editor(),
             ScreenState::Play => self.update_play(dt),
             ScreenState::Result => self.update_result(),
             ScreenState::Mods => self.update_mods(),
@@ -278,8 +364,9 @@ impl Game {
                 0 => self.state = ScreenState::StoryMode,
                 1 => self.state = ScreenState::Freeplay,
                 2 => self.state = ScreenState::CharacterSelect,
-                3 => self.state = ScreenState::Mods,
-                4 => self.state = ScreenState::Options,
+                3 => self.state = ScreenState::ChartEditor,
+                4 => self.state = ScreenState::Mods,
+                5 => self.state = ScreenState::Options,
                 _ => {}
             }
         }
@@ -297,7 +384,7 @@ impl Game {
                 self.state = ScreenState::MainMenu;
                 return;
             }
-            if Rect { x: 80.0, y: 180.0, w: 1120.0, h: 160.0 }.contains(tx, ty) {
+            if (Rect { x: 80.0, y: 180.0, w: 1120.0, h: 160.0 }).contains(tx, ty) {
                 self.audio.play_sfx(SfxKind::Confirm);
                 self.story_active = true;
                 self.story_total_score = 0;
@@ -335,7 +422,6 @@ impl Game {
                 self.state = ScreenState::MainMenu;
                 return;
             }
-            // Touch difficulty selector pills at top right
             for d in 0..DIFFS.len() {
                 let dr = Rect { x: 820.0 + d as f32 * 140.0, y: 24.0, w: 126.0, h: 44.0 };
                 if dr.contains(tx, ty) {
@@ -368,7 +454,7 @@ impl Game {
                 return;
             }
             for i in 0..BUILTIN_CHARS.len() {
-                if Rect { x: 70.0 + i as f32 * 386.0, y: 150.0, w: 356.0, h: 210.0 }.contains(tx, ty) {
+                if (Rect { x: 70.0 + i as f32 * 386.0, y: 150.0, w: 356.0, h: 210.0 }).contains(tx, ty) {
                     self.char_index = i;
                     self.save.settings.selected_character = BUILTIN_CHARS[i].0.to_string();
                     self.persist_save();
@@ -377,13 +463,93 @@ impl Game {
                 }
             }
             for i in 0..BUILTIN_STAGES.len() {
-                if Rect { x: 70.0 + i as f32 * 386.0, y: 440.0, w: 356.0, h: 170.0 }.contains(tx, ty) {
+                if (Rect { x: 70.0 + i as f32 * 386.0, y: 440.0, w: 356.0, h: 170.0 }).contains(tx, ty) {
                     self.stage_index = i;
                     self.save.settings.selected_stage = BUILTIN_STAGES[i].0.to_string();
                     self.persist_save();
                     self.audio.play_sfx(SfxKind::Confirm);
                     return;
                 }
+            }
+        }
+    }
+
+    fn update_chart_editor(&mut self) {
+        if self.input.key_back {
+            self.audio.play_sfx(SfxKind::Cancel);
+            self.state = ScreenState::MainMenu;
+            return;
+        }
+        let prev_btn = Rect { x: 60.0, y: 92.0, w: 160.0, h: 42.0 };
+        let next_btn = Rect { x: 236.0, y: 92.0, w: 160.0, h: 42.0 };
+        let hold_btn = Rect { x: 412.0, y: 92.0, w: 220.0, h: 42.0 };
+        let save_btn = Rect { x: 1000.0, y: 92.0, w: 220.0, h: 42.0 };
+
+        let grid_x = 120.0;
+        let grid_y = 154.0;
+        let cell_w = 130.0;
+        let cell_h = 33.0;
+
+        for (tx, ty) in self.input.tap_events.clone() {
+            if back_button_rect().contains(tx, ty) {
+                self.audio.play_sfx(SfxKind::Cancel);
+                self.state = ScreenState::MainMenu;
+                return;
+            }
+            if prev_btn.contains(tx, ty) {
+                self.editor.section_index = self.editor.section_index.saturating_sub(1);
+                self.audio.play_sfx(SfxKind::Scroll);
+                return;
+            }
+            if next_btn.contains(tx, ty) {
+                self.editor.section_index += 1;
+                self.audio.play_sfx(SfxKind::Scroll);
+                return;
+            }
+            if hold_btn.contains(tx, ty) {
+                self.editor.default_hold_ms = if self.editor.default_hold_ms > 1.0 { 0.0 } else { 250.0 };
+                self.audio.play_sfx(SfxKind::Scroll);
+                return;
+            }
+            if save_btn.contains(tx, ty) {
+                let base = self.save_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                let out_path = base
+                    .join("mods")
+                    .join("custom_chart")
+                    .join("songs")
+                    .join(&self.editor.song_id)
+                    .join("song.gles.json");
+                let meta_path = base.join("mods").join("custom_chart").join("mod.gmod.json");
+                if !meta_path.exists() {
+                    if let Some(p) = meta_path.parent() {
+                        let _ = std::fs::create_dir_all(p);
+                    }
+                    let _ = std::fs::write(
+                        &meta_path,
+                        r#"{"id":"custom_chart","name":"Custom Charts","author":"Player","version":"1.0.0","description":"Saved from Gles Chart Editor","priority":20,"enabled":true,"engine_api":"1.0"}"#,
+                    );
+                }
+                match self.editor.save_to_gmod_json(&out_path) {
+                    Ok(()) => {
+                        self.mod_manager.rescan();
+                        self.audio.play_sfx(SfxKind::Confirm);
+                        self.banner("SAVED TO SONG.GLES.JSON");
+                    }
+                    Err(e) => {
+                        self.banner(&format!("SAVE ERR: {e}"));
+                    }
+                }
+                return;
+            }
+
+            if tx >= grid_x && tx < grid_x + cell_w * EDITOR_LANES as f32
+                && ty >= grid_y && ty < grid_y + cell_h * EDITOR_STEPS as f32
+            {
+                let col = ((tx - grid_x) / cell_w) as usize;
+                let step = ((ty - grid_y) / cell_h) as usize;
+                self.editor.toggle_cell(col, step);
+                self.audio.play_sfx(SfxKind::Scroll);
+                return;
             }
         }
     }
@@ -396,8 +562,19 @@ impl Game {
         song.reset_runtime_state();
         self.conductor.audio_offset_ms = self.save.settings.audio_offset_ms as f64;
         self.conductor.map_time_changes(song.time_changes.clone());
+        self.scripts.reset_for_song(song.events.len());
+        self.script_scroll_speed = None;
+
+        // Check for optional dialogue.json next to the song's audio file
+        self.dialogue = song
+            .inst_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .and_then(DialogueState::load_for_song)
+            .unwrap_or_default();
 
         self.audio.stop();
+        self.menu_music_playing = false;
         self.audio.set_volumes(
             self.save.settings.master_volume,
             self.save.settings.inst_volume,
@@ -410,7 +587,9 @@ impl Game {
             song.initial_bpm(),
             song.duration_ms,
         );
-        self.audio.play();
+        if !self.dialogue.active {
+            self.audio.play();
+        }
 
         self.tally.reset();
         self.health = HEALTH_STARTING;
@@ -445,8 +624,36 @@ impl Game {
     }
 
     fn update_play(&mut self, dt: f32) {
-        let pause_btn = Rect { x: DESIGN_WIDTH - 124.0, y: 18.0, w: 102.0, h: 42.0 };
         let taps = self.input.tap_events.clone();
+
+        // Active Dialogue cutscene before song begins
+        if self.dialogue.active {
+            self.dialogue.update(dt);
+            let skip_btn = Rect { x: DESIGN_WIDTH - 134.0, y: 20.0, w: 112.0, h: 42.0 };
+            if self.input.key_back {
+                self.dialogue.skip();
+                self.audio.play();
+                return;
+            }
+            for &(tx, ty) in &taps {
+                if skip_btn.contains(tx, ty) {
+                    self.dialogue.skip();
+                    self.audio.play();
+                    return;
+                }
+                if self.dialogue.advance() {
+                    self.audio.play();
+                    return;
+                }
+                self.audio.play_sfx(SfxKind::Scroll);
+            }
+            if self.input.key_confirm && self.dialogue.advance() {
+                self.audio.play();
+            }
+            return;
+        }
+
+        let pause_btn = Rect { x: DESIGN_WIDTH - 124.0, y: 18.0, w: 102.0, h: 42.0 };
         for &(tx, ty) in &taps {
             if !self.paused && pause_btn.contains(tx, ty) {
                 self.paused = true;
@@ -456,39 +663,36 @@ impl Game {
         }
         if self.input.key_back {
             self.paused = !self.paused;
-            if self.paused {
-                self.audio.pause();
-            } else {
-                self.audio.play();
-            }
+            if self.paused { self.audio.pause(); } else { self.audio.play(); }
             return;
         }
         if self.paused {
             for (tx, ty) in taps {
-                if Rect { x: 460.0, y: 240.0, w: 360.0, h: 54.0 }.contains(tx, ty) {
+                if (Rect { x: 460.0, y: 240.0, w: 360.0, h: 54.0 }).contains(tx, ty) {
                     self.paused = false;
                     self.audio.play();
                     return;
                 }
-                if Rect { x: 460.0, y: 308.0, w: 360.0, h: 54.0 }.contains(tx, ty) {
+                if (Rect { x: 460.0, y: 308.0, w: 360.0, h: 54.0 }).contains(tx, ty) {
                     self.start_song(self.song_index);
                     return;
                 }
-                if Rect { x: 460.0, y: 376.0, w: 360.0, h: 54.0 }.contains(tx, ty) {
+                if (Rect { x: 460.0, y: 376.0, w: 360.0, h: 54.0 }).contains(tx, ty) {
                     self.save.settings.downscroll = !self.save.settings.downscroll;
                     self.persist_save();
                     return;
                 }
-                if Rect { x: 460.0, y: 444.0, w: 360.0, h: 54.0 }.contains(tx, ty) {
+                if (Rect { x: 460.0, y: 444.0, w: 360.0, h: 54.0 }).contains(tx, ty) {
                     self.save.settings.botplay = !self.save.settings.botplay;
                     self.persist_save();
                     return;
                 }
-                if Rect { x: 460.0, y: 512.0, w: 360.0, h: 54.0 }.contains(tx, ty) {
+                if (Rect { x: 460.0, y: 512.0, w: 360.0, h: 54.0 }).contains(tx, ty) {
                     self.audio.stop();
                     self.paused = false;
                     self.story_active = false;
                     self.state = ScreenState::Freeplay;
+                    self.ensure_menu_music();
                     return;
                 }
             }
@@ -506,7 +710,7 @@ impl Game {
             self.song_time_ms += (dt as f64) * 1000.0;
         }
 
-        // 3-2-1-GO countdown synced to initial 1.8s buffer
+        // Countdown 3-2-1-GO
         let next_cd = if self.song_time_ms < 450.0 {
             3
         } else if self.song_time_ms < 900.0 {
@@ -532,6 +736,26 @@ impl Game {
         let tick = self.conductor.update(self.song_time_ms);
         if tick.beat_hit {
             self.beat_bop = 0.85;
+        }
+
+        // Run ScriptEngine on timed song events
+        if let Some(song) = &self.active_song {
+            self.scripts.update_events(&song.events, self.song_time_ms);
+        }
+        for action in self.scripts.drain_actions() {
+            match action {
+                ScriptAction::CameraZoom { amount } => self.beat_bop = (self.beat_bop + amount * 8.0).min(2.0),
+                ScriptAction::ShakeCamera { intensity } => self.shake_intensity = intensity.max(self.shake_intensity),
+                ScriptAction::FlashScreen { r, g, b, alpha } => {
+                    if self.save.settings.flashing_lights {
+                        self.flash_color = [r, g, b];
+                        self.flash_alpha = alpha.clamp(0.0, 0.85);
+                    }
+                }
+                ScriptAction::SetScrollSpeed { speed } => self.script_scroll_speed = Some(speed),
+                ScriptAction::ShowBanner { text } => self.banner(&text),
+                ScriptAction::ChangeBpm { bpm } => self.conductor.bpm = bpm.max(20.0),
+            }
         }
 
         let sys = self.save.settings.scoring_system;
@@ -589,7 +813,6 @@ impl Game {
                                 best_idx = Some(i);
                             }
                         }
-
                         if let Some(i) = best_idx {
                             let n = &mut song.notes[i];
                             let diff_ms = song_t - n.time_ms;
@@ -658,6 +881,7 @@ impl Game {
             self.audio.set_player_voice_muted(true);
             self.audio.play_sfx(SfxKind::Miss);
             if self.save.settings.flashing_lights {
+                self.flash_color = [0.92, 0.22, 0.30];
                 self.flash_alpha = 0.25;
             }
         }
@@ -685,6 +909,7 @@ impl Game {
             } else {
                 self.story_active = false;
                 self.state = ScreenState::Result;
+                self.ensure_menu_music();
             }
         }
     }
@@ -695,11 +920,11 @@ impl Game {
             return;
         }
         for (tx, ty) in self.input.tap_events.clone() {
-            if Rect { x: 410.0, y: 540.0, w: 220.0, h: 58.0 }.contains(tx, ty) {
+            if (Rect { x: 410.0, y: 540.0, w: 220.0, h: 58.0 }).contains(tx, ty) {
                 self.start_song(self.song_index);
                 return;
             }
-            if Rect { x: 650.0, y: 540.0, w: 220.0, h: 58.0 }.contains(tx, ty) {
+            if (Rect { x: 650.0, y: 540.0, w: 220.0, h: 58.0 }).contains(tx, ty) {
                 self.state = ScreenState::Freeplay;
                 return;
             }
@@ -742,12 +967,7 @@ impl Game {
             self.state = ScreenState::MainMenu;
             return;
         }
-        let tabs = [
-            OptionsTab::Prefs,
-            OptionsTab::Controls,
-            OptionsTab::Audio,
-            OptionsTab::Save,
-        ];
+        let tabs = [OptionsTab::Prefs, OptionsTab::Controls, OptionsTab::Audio, OptionsTab::Save];
         for (tx, ty) in self.input.tap_events.clone() {
             if back_button_rect().contains(tx, ty) {
                 self.audio.play_sfx(SfxKind::Cancel);
@@ -880,6 +1100,7 @@ impl Game {
             ScreenState::StoryMode => self.render_story_mode(),
             ScreenState::Freeplay => self.render_freeplay(),
             ScreenState::CharacterSelect => self.render_char_select(),
+            ScreenState::ChartEditor => self.render_chart_editor(),
             ScreenState::Play => self.render_play(),
             ScreenState::Result => self.render_result(),
             ScreenState::Mods => self.render_mods(),
@@ -890,6 +1111,40 @@ impl Game {
             self.renderer.draw_rect_outline(380.0, 20.0, 520.0, 42.0, 2.0, UI_ACCENT);
             self.renderer.draw_text_centered(msg, DESIGN_WIDTH * 0.5, 32.0, 2.4, UI_TEXT);
         }
+    }
+
+    fn render_character_or_sprite(&mut self, key: &str, cx: f32, base_y: f32, accent: [f32; 4], pose: i8) {
+        let prefix = match pose {
+            0 => if key == "bf" { "BF NOTE LEFT" } else { "Dad Sing Note LEFT" },
+            1 => if key == "bf" { "BF NOTE DOWN" } else { "Dad Sing Note DOWN" },
+            2 => if key == "bf" { "BF NOTE UP" } else { "Dad Sing Note UP" },
+            3 => if key == "bf" { "BF NOTE RIGHT" } else { "Dad Sing Note RIGHT" },
+            _ => if key == "bf" { "BF idle dance" } else { "Dad idle dance" },
+        };
+        if let Some(sheet) = self.sprites.sheets.get(key) {
+            if let Some(frame) = sheet.atlas.frame_for_anim(prefix, self.elapsed_sec, 12.0, true) {
+                let u0 = frame.x as f32 / sheet.tex_width.max(1) as f32;
+                let v0 = frame.y as f32 / sheet.tex_height.max(1) as f32;
+                let u1 = (frame.x + frame.w) as f32 / sheet.tex_width.max(1) as f32;
+                let v1 = (frame.y + frame.h) as f32 / sheet.tex_height.max(1) as f32;
+                let draw_h = 220.0;
+                let draw_w = draw_h * (frame.w.max(1) as f32 / frame.h.max(1) as f32);
+                self.renderer.draw_textured_quad(
+                    sheet.tex_id,
+                    cx - draw_w * 0.5,
+                    base_y - draw_h,
+                    draw_w,
+                    draw_h,
+                    u0,
+                    v0,
+                    u1,
+                    v1,
+                    [1.0, 1.0, 1.0, 1.0],
+                );
+                return;
+            }
+        }
+        self.renderer.draw_character_silhouette(cx, base_y, 1.0, accent, pose, self.beat_bop);
     }
 
     fn render_title(&mut self) {
@@ -909,14 +1164,20 @@ impl Game {
         r.draw_rect(420.0, 492.0, 440.0, 62.0, UI_SURFACE);
         r.draw_rect_outline(420.0, 492.0, 440.0, 62.0, 2.0, [UI_ACCENT[0], UI_ACCENT[1], UI_ACCENT[2], pulse]);
         r.draw_text_centered("TAP TO START", DESIGN_WIDTH * 0.5, 512.0, 3.4, UI_TEXT);
-        r.draw_text_centered(&format!("V{}  |  FULL TOUCH MOBILE CONTROLS", ENGINE_VERSION), DESIGN_WIDTH * 0.5, 668.0, 2.0, UI_TEXT_MUTED);
+        r.draw_text_centered(&format!("V{}  |  FULL TOUCH + BUNDLED FNF ASSETS", ENGINE_VERSION), DESIGN_WIDTH * 0.5, 668.0, 2.0, UI_TEXT_MUTED);
     }
 
     fn render_main_menu(&mut self) {
         let r = &mut self.renderer;
         r.draw_rect(0.0, 0.0, DESIGN_WIDTH, 6.0, UI_ACCENT);
-        r.draw_text(ENGINE_NAME, 56.0, 42.0, 5.2, UI_TEXT);
-        r.draw_text(&format!("{}  |  {} SONGS  |  SAVE ACTIVE", TARGET_API_LABEL, self.mod_manager.songs.len()), 56.0, 92.0, 2.1, UI_TEXT_MUTED);
+        r.draw_text(ENGINE_NAME, 56.0, 36.0, 5.0, UI_TEXT);
+        r.draw_text(
+            &format!("{}  |  {} SONGS  |  MENU BGM: {}", TARGET_API_LABEL, self.mod_manager.songs.len(), if self.menu_music_path.is_some() { "READY" } else { "NONE" }),
+            56.0,
+            84.0,
+            2.0,
+            UI_TEXT_MUTED,
+        );
         for (i, label) in MENU_ITEMS.iter().enumerate() {
             let rect = menu_button_rect(i);
             let sel = i == self.menu_index;
@@ -925,19 +1186,21 @@ impl Game {
             if sel {
                 r.draw_rect(rect.x, rect.y, 8.0, rect.h, UI_ACCENT);
             }
-            r.draw_text(label, rect.x + 32.0, rect.y + 20.0, 3.6, UI_TEXT);
+            r.draw_text(label, rect.x + 28.0, rect.y + 19.0, 3.2, UI_TEXT);
         }
-        r.draw_rect(640.0, 156.0, 584.0, 420.0, UI_SURFACE);
-        r.draw_rect_outline(640.0, 156.0, 584.0, 420.0, 2.0, UI_BORDER);
-        r.draw_text("ENGINE STATUS", 674.0, 192.0, 3.0, UI_ACCENT);
-        r.draw_text("RENDERER: OPENGL ES 3.0 + TEXTURE ATLAS", 674.0, 246.0, 2.0, UI_TEXT);
-        r.draw_text("AUDIO: AAUDIO DUAL VOICES + SFX MIXER", 674.0, 282.0, 2.0, UI_TEXT);
-        r.draw_text("SAVE: PERSISTENT JSON (GLES_SAVE.JSON)", 674.0, 318.0, 2.0, UI_TEXT);
-        r.draw_text(&format!("DOWNSCROLL: {} (1-TAP IN OPTIONS)", on_off(self.save.settings.downscroll)), 674.0, 354.0, 2.0, UI_ACCENT);
-        r.draw_text(&format!("CONTROLS: {}", self.save.settings.touch.mode.label()), 674.0, 390.0, 2.0, UI_TEXT);
-        r.draw_text(&format!("SCORING: {}", self.save.settings.scoring_system.label()), 674.0, 426.0, 2.0, UI_TEXT);
-        r.draw_text(&format!("MODS LOADED: {}", self.mod_manager.mods.len()), 674.0, 462.0, 2.0, UI_TEXT_MUTED);
-        r.draw_text("NO KEYBOARD NEEDED ON ANDROID", 674.0, 514.0, 2.1, UI_TEXT);
+        r.draw_rect(640.0, 136.0, 584.0, 492.0, UI_SURFACE);
+        r.draw_rect_outline(640.0, 136.0, 584.0, 492.0, 2.0, UI_BORDER);
+        r.draw_text("ENGINE STATUS", 674.0, 174.0, 3.0, UI_ACCENT);
+        r.draw_text("RENDERER: OPENGL ES 3.0 + SPARROW XML", 674.0, 232.0, 2.0, UI_TEXT);
+        r.draw_text("AUDIO: AAUDIO DUAL VOICES + SFX + MENU BGM", 674.0, 270.0, 2.0, UI_TEXT);
+        r.draw_text(&format!("SPRITES LOADED: {}", self.sprites.sheets.len()), 674.0, 308.0, 2.0, UI_TEXT);
+        r.draw_text("SCRIPTING: .GSCRIPT / CHART EVENTS ACTIVE", 674.0, 346.0, 2.0, UI_TEXT);
+        r.draw_text("CUTSCENE: DIALOGUE.JSON TYPEWRITER READY", 674.0, 384.0, 2.0, UI_TEXT);
+        r.draw_text("EDITOR: TOUCH 8-LANE X 16-STEP GRID", 674.0, 422.0, 2.0, UI_TEXT);
+        r.draw_text(&format!("DOWNSCROLL: {} (1-TAP IN OPTIONS)", on_off(self.save.settings.downscroll)), 674.0, 460.0, 2.0, UI_ACCENT);
+        r.draw_text(&format!("CONTROLS: {}", self.save.settings.touch.mode.label()), 674.0, 498.0, 2.0, UI_TEXT);
+        r.draw_text(&format!("MODS LOADED: {}", self.mod_manager.mods.len()), 674.0, 536.0, 2.0, UI_TEXT_MUTED);
+        r.draw_text("SAVE: GLES_SAVE.JSON PERSISTENT", 674.0, 574.0, 2.0, UI_TEXT_MUTED);
     }
 
     fn render_story_mode(&mut self) {
@@ -995,6 +1258,58 @@ impl Game {
         }
     }
 
+    fn render_chart_editor(&mut self) {
+        let r = &mut self.renderer;
+        render_header(r, "CHART EDITOR");
+
+        for (rect, label, active) in [
+            (Rect { x: 60.0, y: 92.0, w: 160.0, h: 42.0 }, "< PREV SEC", false),
+            (Rect { x: 236.0, y: 92.0, w: 160.0, h: 42.0 }, "NEXT SEC >", false),
+            (
+                Rect { x: 412.0, y: 92.0, w: 220.0, h: 42.0 },
+                if self.editor.default_hold_ms > 1.0 { "HOLD: 250MS" } else { "HOLD: OFF" },
+                self.editor.default_hold_ms > 1.0,
+            ),
+            (Rect { x: 1000.0, y: 92.0, w: 220.0, h: 42.0 }, "SAVE JSON", true),
+        ] {
+            r.draw_rect(rect.x, rect.y, rect.w, rect.h, if active { UI_SURFACE_ALT } else { UI_SURFACE });
+            r.draw_rect_outline(rect.x, rect.y, rect.w, rect.h, 2.0, if active { UI_ACCENT } else { UI_BORDER });
+            r.draw_text_centered(label, rect.x + rect.w * 0.5, rect.y + 14.0, 2.0, if active { UI_ACCENT } else { UI_TEXT });
+        }
+        r.draw_text(
+            &format!("SEC {} | NOTES {}", self.editor.section_index + 1, self.editor.notes.len()),
+            664.0,
+            106.0,
+            2.1,
+            UI_TEXT_MUTED,
+        );
+
+        let grid_x = 120.0;
+        let grid_y = 154.0;
+        let cell_w = 130.0;
+        let cell_h = 33.0;
+        for step in 0..EDITOR_STEPS {
+            for col in 0..EDITOR_LANES {
+                let x = grid_x + col as f32 * cell_w;
+                let y = grid_y + step as f32 * cell_h;
+                let beat_row = step % 4 == 0;
+                let filled = self.editor.has_note(col, step);
+                let bg = if filled {
+                    COLOR_NOTES[col % 4]
+                } else if col < 4 {
+                    if beat_row { [0.14, 0.12, 0.15, 0.95] } else { [0.09, 0.09, 0.12, 0.95] }
+                } else if beat_row {
+                    [0.12, 0.16, 0.21, 0.95]
+                } else {
+                    [0.08, 0.11, 0.15, 0.95]
+                };
+                r.draw_rect(x + 1.0, y + 1.0, cell_w - 2.0, cell_h - 2.0, bg);
+            }
+        }
+        r.draw_text("OPPONENT (LEFT)", grid_x + 150.0, grid_y + EDITOR_STEPS as f32 * cell_h + 10.0, 1.9, UI_TEXT_MUTED);
+        r.draw_text("PLAYER (RIGHT)", grid_x + cell_w * 4.0 + 160.0, grid_y + EDITOR_STEPS as f32 * cell_h + 10.0, 1.9, UI_ACCENT);
+    }
+
     fn render_play(&mut self) {
         let downscroll = self.save.settings.downscroll;
         let receptor_y = if downscroll { 560.0 } else { 118.0 };
@@ -1003,7 +1318,9 @@ impl Game {
         let lane_step = 104.0;
         let arrow_size = 78.0;
         let song_t = self.conductor.effective_position();
-        let speed = if let Some(song) = &self.active_song {
+        let speed = if let Some(sp) = self.script_scroll_speed {
+            sp
+        } else if let Some(song) = &self.active_song {
             if self.save.settings.scroll_speed_override > 0.1 {
                 self.save.settings.scroll_speed_override
             } else {
@@ -1014,18 +1331,17 @@ impl Game {
         };
         let px_per_ms = 0.45 * speed;
 
-        // Subtle stage floor & characters
         self.renderer.draw_rect(0.0, 560.0, DESIGN_WIDTH, 160.0, [0.09, 0.11, 0.15, 0.55]);
         let plr_accent = BUILTIN_CHARS[self.char_index % BUILTIN_CHARS.len()].1;
-        self.renderer.draw_character_silhouette(310.0, 590.0, 1.0, [0.92, 0.24, 0.30, 1.0], self.opp_pose.0, self.beat_bop);
-        self.renderer.draw_character_silhouette(930.0, 590.0, 1.0, plr_accent, self.player_pose.0, self.beat_bop);
+        let opp_pose = self.opp_pose.0;
+        let plr_pose = self.player_pose.0;
+        self.render_character_or_sprite("dad", 310.0, 590.0, [0.92, 0.24, 0.30, 1.0], opp_pose);
+        self.render_character_or_sprite("bf", 930.0, 590.0, plr_accent, plr_pose);
 
-        // Lane rails
         for base in [opp_start_x, plr_start_x] {
             self.renderer.draw_rect(base - 64.0, 0.0, lane_step * 3.0 + 128.0, DESIGN_HEIGHT, [0.06, 0.08, 0.11, 0.58]);
         }
 
-        // Touch overlay
         let zones = compute_touch_zones(&self.save.settings.touch);
         match self.save.settings.touch.mode {
             TouchLayoutMode::Hitbox4Lane => {
@@ -1048,7 +1364,6 @@ impl Game {
             }
         }
 
-        // Receptors
         for lane in 0..NUM_LANES {
             self.renderer.draw_arrow(opp_start_x + lane as f32 * lane_step, receptor_y, arrow_size, lane as u8, [0.24, 0.27, 0.34, 0.85], [0.08, 0.09, 0.12, 1.0]);
             let flash = self.receptor_flash[lane];
@@ -1061,19 +1376,14 @@ impl Game {
             self.renderer.draw_arrow(plr_start_x + lane as f32 * lane_step, receptor_y, arrow_size + flash * 8.0, lane as u8, p_fill, [0.05, 0.06, 0.08, 1.0]);
         }
 
-        // Notes & sustains
         if let Some(song) = &self.active_song {
             for n in &song.notes {
-                if n.hit && !n.holding {
-                    continue;
-                }
+                if n.hit && !n.holding { continue; }
                 let base_x = if n.is_player { plr_start_x } else { opp_start_x };
                 let cx = base_x + (n.lane as f32) * lane_step;
                 let dt_ms = n.time_ms - song_t;
                 let y = if downscroll { receptor_y - (dt_ms as f32) * px_per_ms } else { receptor_y + (dt_ms as f32) * px_per_ms };
-                if y < -140.0 || y > DESIGN_HEIGHT + 240.0 {
-                    continue;
-                }
+                if y < -140.0 || y > DESIGN_HEIGHT + 240.0 { continue; }
                 let c = COLOR_NOTES[(n.lane as usize) % NUM_LANES];
                 if n.length_ms > 0.0 {
                     let rem_ms = (n.length_ms - n.hold_progress_ms).max(0.0);
@@ -1088,7 +1398,6 @@ impl Game {
             }
         }
 
-        // Note splash particles
         for p in &self.flashes {
             let mut c = p.color;
             c[3] = p.life.clamp(0.0, 1.0);
@@ -1096,14 +1405,27 @@ impl Game {
             self.renderer.draw_rect(p.x - s * 0.5, p.y - s * 0.5, s, s, c);
         }
 
-        // Countdown banner
+        if self.dialogue.active {
+            let bx = 80.0;
+            let by = 480.0;
+            let bw = 1120.0;
+            let bh = 180.0;
+            self.renderer.draw_rect(bx, by, bw, bh, UI_SURFACE_ALT);
+            self.renderer.draw_rect_outline(bx, by, bw, bh, 3.0, UI_ACCENT);
+            if let Some(line) = self.dialogue.current_line() {
+                self.renderer.draw_text(&line.speaker.to_uppercase(), bx + 32.0, by + 24.0, 2.8, line.color);
+            }
+            let vis = self.dialogue.visible_text();
+            self.renderer.draw_text(&vis, bx + 32.0, by + 76.0, 2.4, UI_TEXT);
+            self.renderer.draw_text("TAP TO CONTINUE", bx + bw - 260.0, by + bh - 34.0, 1.8, UI_TEXT_MUTED);
+            self.renderer.draw_rect(DESIGN_WIDTH - 134.0, 20.0, 112.0, 42.0, UI_SURFACE);
+            self.renderer.draw_rect_outline(DESIGN_WIDTH - 134.0, 20.0, 112.0, 42.0, 2.0, UI_BORDER);
+            self.renderer.draw_text_centered("SKIP", DESIGN_WIDTH - 78.0, 33.0, 2.1, UI_TEXT);
+            return;
+        }
+
         if self.countdown_step >= 0 {
-            let lbl = match self.countdown_step {
-                3 => "3",
-                2 => "2",
-                1 => "1",
-                _ => "GO!",
-            };
+            let lbl = match self.countdown_step { 3 => "3", 2 => "2", 1 => "1", _ => "GO!" };
             self.renderer.draw_text_centered(lbl, DESIGN_WIDTH * 0.5, 290.0, 11.0, UI_ACCENT);
         } else if let Some((j, t, ms)) = self.last_judgement {
             let alpha = (t / 0.60).clamp(0.0, 1.0);
@@ -1116,7 +1438,6 @@ impl Game {
             }
         }
 
-        // Health bar + beat-bopping icons
         let hb_w = 560.0;
         let hb_h = 18.0;
         let hb_x = (DESIGN_WIDTH - hb_w) * 0.5;
@@ -1141,10 +1462,9 @@ impl Game {
         self.renderer.draw_text_centered(&hud, DESIGN_WIDTH * 0.5, hb_y + 28.0, 2.1, UI_TEXT);
 
         if self.flash_alpha > 0.01 {
-            self.renderer.draw_rect(0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [0.92, 0.22, 0.30, self.flash_alpha]);
+            self.renderer.draw_rect(0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [self.flash_color[0], self.flash_color[1], self.flash_color[2], self.flash_alpha]);
         }
 
-        // Pause button
         self.renderer.draw_rect(DESIGN_WIDTH - 124.0, 18.0, 102.0, 42.0, UI_SURFACE);
         self.renderer.draw_rect_outline(DESIGN_WIDTH - 124.0, 18.0, 102.0, 42.0, 2.0, UI_BORDER);
         self.renderer.draw_text_centered("PAUSE", DESIGN_WIDTH - 73.0, 31.0, 2.2, UI_TEXT);
@@ -1269,7 +1589,6 @@ impl Game {
             r.draw_text(val, rect.x + rect.w - 280.0, rect.y + 18.0, 2.3, UI_ACCENT);
         }
 
-        // Live touch layout preview in Controls tab using exact same compute_touch_zones formula
         if self.options_tab == OptionsTab::Controls {
             let px = 320.0;
             let py = 430.0;
@@ -1312,7 +1631,7 @@ fn back_button_rect() -> Rect {
 }
 
 fn menu_button_rect(i: usize) -> Rect {
-    Rect { x: 56.0, y: 156.0 + i as f32 * 88.0, w: 520.0, h: 70.0 }
+    Rect { x: 56.0, y: 136.0 + i as f32 * 82.0, w: 520.0, h: 66.0 }
 }
 
 fn list_row_rect(i: usize) -> Rect {
