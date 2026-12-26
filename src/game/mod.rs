@@ -9,11 +9,11 @@ use crate::audio::{AudioEngine, SfxKind};
 use crate::chart::LoadedSong;
 use crate::core::conductor::Conductor;
 use crate::core::constants::{
-    COLOR_HEALTH_GREEN, COLOR_HEALTH_RED, COLOR_NOTES, DESIGN_HEIGHT, DESIGN_WIDTH, ENGINE_NAME,
-    ENGINE_VERSION, HEALTH_BAD_BONUS, HEALTH_GOOD_BONUS, HEALTH_HOLD_BONUS_PER_SECOND,
+    COLOR_HEALTH_GREEN, COLOR_HEALTH_RED, COLOR_NOTES, DESIGN_HEIGHT, DESIGN_WIDTH,
+    HEALTH_BAD_BONUS, HEALTH_GOOD_BONUS, HEALTH_HOLD_BONUS_PER_SECOND,
     HEALTH_MAX, HEALTH_MIN, HEALTH_MISS_PENALTY, HEALTH_SHIT_BONUS, HEALTH_SICK_BONUS,
     HEALTH_STARTING, NUM_LANES, SCORE_GHOST_MISS_PENALTY, SCORE_HOLD_BONUS_PER_SECOND,
-    TARGET_API_LABEL, UI_ACCENT, UI_BG, UI_BORDER, UI_SURFACE, UI_SURFACE_ALT, UI_TEXT,
+    UI_ACCENT, UI_BG, UI_BORDER, UI_SURFACE, UI_SURFACE_ALT, UI_TEXT,
     UI_TEXT_MUTED,
 };
 use crate::core::scoring::{
@@ -154,6 +154,17 @@ impl Game {
             let img_dir = m.root_dir.join("images");
             sprites.load_sparrow_pair("bf", &img_dir.join("bf.png"), &img_dir.join("bf.xml"));
             sprites.load_sparrow_pair("dad", &img_dir.join("dad.png"), &img_dir.join("dad.xml"));
+            sprites.load_sparrow_pair("gf", &img_dir.join("gf.png"), &img_dir.join("gf.xml"));
+            sprites.load_sparrow_pair("notes", &img_dir.join("notes.png"), &img_dir.join("notes.xml"));
+            sprites.load_sparrow_pair("logoBumpin", &img_dir.join("logoBumpin.png"), &img_dir.join("logoBumpin.xml"));
+            sprites.load_image("menuBG", &img_dir.join("menuBG.png"));
+            sprites.load_image("menuDesat", &img_dir.join("menuDesat.png"));
+            sprites.load_image("stageback", &img_dir.join("stageback.png"));
+            sprites.load_image("stagefront", &img_dir.join("stagefront.png"));
+            sprites.load_image("stagecurtains", &img_dir.join("stagecurtains.png"));
+            sprites.load_image("healthBar", &img_dir.join("healthBar.png"));
+            sprites.load_image("icon-bf", &img_dir.join("icon-bf.png"));
+            sprites.load_image("icon-dad", &img_dir.join("icon-dad.png"));
         }
 
         // Locate freakyMenu.ogg from bundled fnf_official or any enabled mod
@@ -1119,7 +1130,11 @@ impl Game {
             1 => if key == "bf" { "BF NOTE DOWN" } else { "Dad Sing Note DOWN" },
             2 => if key == "bf" { "BF NOTE UP" } else { "Dad Sing Note UP" },
             3 => if key == "bf" { "BF NOTE RIGHT" } else { "Dad Sing Note RIGHT" },
-            _ => if key == "bf" { "BF idle dance" } else { "Dad idle dance" },
+            _ => match key {
+                "bf" => "BF idle dance",
+                "gf" => "GF Dancing Beat",
+                _ => "Dad idle dance",
+            },
         };
         if let Some(sheet) = self.sprites.sheets.get(key) {
             if let Some(frame) = sheet.atlas.frame_for_anim(prefix, self.elapsed_sec, 12.0, true) {
@@ -1127,7 +1142,7 @@ impl Game {
                 let v0 = frame.y as f32 / sheet.tex_height.max(1) as f32;
                 let u1 = (frame.x + frame.w) as f32 / sheet.tex_width.max(1) as f32;
                 let v1 = (frame.y + frame.h) as f32 / sheet.tex_height.max(1) as f32;
-                let draw_h = 220.0;
+                let draw_h = if key == "gf" { 300.0 } else { 320.0 };
                 let draw_w = draw_h * (frame.w.max(1) as f32 / frame.h.max(1) as f32);
                 self.renderer.draw_textured_quad(
                     sheet.tex_id,
@@ -1147,63 +1162,69 @@ impl Game {
         self.renderer.draw_character_silhouette(cx, base_y, 1.0, accent, pose, self.beat_bop);
     }
 
+    fn draw_image_key(&mut self, key: &str, x: f32, y: f32, w: f32, h: f32, tint: [f32; 4]) -> bool {
+        if let Some(img) = self.sprites.images.get(key) {
+            self.renderer.draw_textured_quad(img.tex_id, x, y, w, h, 0.0, 0.0, 1.0, 1.0, tint);
+            return true;
+        }
+        false
+    }
+
     fn render_title(&mut self) {
+        let has_menu_bg = self.draw_image_key("menuBG", 0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [0.95, 0.95, 0.95, 1.0]);
+        let has_logo = if let Some(sheet) = self.sprites.sheets.get("logoBumpin") {
+            if let Some(frame) = sheet.atlas.frame_for_anim("logo bumpin", self.elapsed_sec, 24.0, true) {
+                let u0 = frame.x as f32 / sheet.tex_width.max(1) as f32;
+                let v0 = frame.y as f32 / sheet.tex_height.max(1) as f32;
+                let u1 = (frame.x + frame.w) as f32 / sheet.tex_width.max(1) as f32;
+                let v1 = (frame.y + frame.h) as f32 / sheet.tex_height.max(1) as f32;
+                let scale = 1.0 + self.beat_bop * 0.06;
+                let dh = 360.0 * scale;
+                let dw = dh * (frame.w.max(1) as f32 / frame.h.max(1) as f32);
+                self.renderer.draw_textured_quad(sheet.tex_id, DESIGN_WIDTH * 0.5 - dw * 0.5, 60.0, dw, dh, u0, v0, u1, v1, [1.0, 1.0, 1.0, 1.0]);
+                true
+            } else { false }
+        } else { false };
         let r = &mut self.renderer;
-        for gx in (0..1280).step_by(80) {
-            r.draw_rect(gx as f32, 0.0, 1.0, DESIGN_HEIGHT, [0.12, 0.15, 0.20, 0.45]);
+        if !has_menu_bg {
+            r.draw_rect(0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [0.99, 0.91, 0.44, 1.0]);
+            r.draw_rect(0.0, DESIGN_HEIGHT * 0.58, DESIGN_WIDTH, DESIGN_HEIGHT * 0.42, [0.96, 0.51, 0.68, 0.55]);
         }
-        r.draw_rect(0.0, 0.0, DESIGN_WIDTH, 6.0, UI_ACCENT);
-        let start_x = DESIGN_WIDTH * 0.5 - 92.0 * 1.5;
-        for lane in 0..NUM_LANES {
-            let bop = if lane == (self.conductor.current_beat.max(0) as usize % 4) { 10.0 * self.beat_bop } else { 0.0 };
-            r.draw_arrow(start_x + lane as f32 * 92.0, 220.0 - bop, 64.0, lane as u8, COLOR_NOTES[lane], [0.02, 0.03, 0.04, 1.0]);
+        if !has_logo {
+            let start_x = DESIGN_WIDTH * 0.5 - 92.0 * 1.5;
+            for lane in 0..NUM_LANES {
+                let bop = if lane == (self.conductor.current_beat.max(0) as usize % 4) { 14.0 * self.beat_bop } else { 0.0 };
+                r.draw_arrow(start_x + lane as f32 * 92.0, 170.0 - bop, 74.0, lane as u8, COLOR_NOTES[lane], [0.02, 0.03, 0.04, 1.0]);
+            }
+            r.draw_text_centered("FRIDAY NIGHT FUNKIN'", DESIGN_WIDTH * 0.5, 290.0, 6.2, [1.0, 1.0, 1.0, 1.0]);
         }
-        r.draw_text_centered(ENGINE_NAME, DESIGN_WIDTH * 0.5, 300.0, 9.0, UI_TEXT);
-        r.draw_text_centered(&format!("PURE RUST  /  {}  /  GMOD V1", TARGET_API_LABEL), DESIGN_WIDTH * 0.5, 390.0, 2.6, UI_ACCENT);
-        let pulse = 0.65 + 0.35 * (self.elapsed_sec * 3.0).sin() as f32;
-        r.draw_rect(420.0, 492.0, 440.0, 62.0, UI_SURFACE);
-        r.draw_rect_outline(420.0, 492.0, 440.0, 62.0, 2.0, [UI_ACCENT[0], UI_ACCENT[1], UI_ACCENT[2], pulse]);
-        r.draw_text_centered("TAP TO START", DESIGN_WIDTH * 0.5, 512.0, 3.4, UI_TEXT);
-        r.draw_text_centered(&format!("V{}  |  FULL TOUCH + BUNDLED FNF ASSETS", ENGINE_VERSION), DESIGN_WIDTH * 0.5, 668.0, 2.0, UI_TEXT_MUTED);
+        let pulse = 0.70 + 0.30 * (self.elapsed_sec * 3.5).sin() as f32;
+        r.draw_rect(380.0, 520.0, 520.0, 68.0, [0.05, 0.05, 0.09, 0.78]);
+        r.draw_rect_outline(380.0, 520.0, 520.0, 68.0, 3.0, [1.0, 1.0, 1.0, pulse]);
+        r.draw_text_centered("TAP TO START", DESIGN_WIDTH * 0.5, 542.0, 3.8, [1.0, 1.0, 1.0, pulse]);
     }
 
     fn render_main_menu(&mut self) {
+        let has_bg = self.draw_image_key("menuBG", 0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [1.0, 0.96, 0.80, 1.0]);
         let r = &mut self.renderer;
-        r.draw_rect(0.0, 0.0, DESIGN_WIDTH, 6.0, UI_ACCENT);
-        r.draw_text(ENGINE_NAME, 56.0, 36.0, 5.0, UI_TEXT);
-        r.draw_text(
-            &format!("{}  |  {} SONGS  |  MENU BGM: {}", TARGET_API_LABEL, self.mod_manager.songs.len(), if self.menu_music_path.is_some() { "READY" } else { "NONE" }),
-            56.0,
-            84.0,
-            2.0,
-            UI_TEXT_MUTED,
-        );
+        if !has_bg {
+            r.draw_rect(0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [0.99, 0.91, 0.44, 1.0]);
+        }
+        r.draw_text_centered("FRIDAY NIGHT FUNKIN'", DESIGN_WIDTH * 0.5, 42.0, 4.6, [0.08, 0.08, 0.12, 0.95]);
         for (i, label) in MENU_ITEMS.iter().enumerate() {
             let rect = menu_button_rect(i);
             let sel = i == self.menu_index;
-            r.draw_rect(rect.x, rect.y, rect.w, rect.h, if sel { UI_SURFACE_ALT } else { UI_SURFACE });
-            r.draw_rect_outline(rect.x, rect.y, rect.w, rect.h, 2.0, if sel { UI_ACCENT } else { UI_BORDER });
-            if sel {
-                r.draw_rect(rect.x, rect.y, 8.0, rect.h, UI_ACCENT);
-            }
-            r.draw_text(label, rect.x + 28.0, rect.y + 19.0, 3.2, UI_TEXT);
+            let bop = if sel { 4.0 * self.beat_bop } else { 0.0 };
+            let bg = if sel { [0.98, 0.44, 0.72, 0.95] } else { [0.06, 0.06, 0.10, 0.78] };
+            let outline = if sel { [1.0, 1.0, 1.0, 1.0] } else { [0.95, 0.95, 0.95, 0.45] };
+            r.draw_rect(rect.x - bop, rect.y - bop * 0.5, rect.w + bop * 2.0, rect.h + bop, bg);
+            r.draw_rect_outline(rect.x - bop, rect.y - bop * 0.5, rect.w + bop * 2.0, rect.h + bop, if sel { 4.0 } else { 2.0 }, outline);
+            r.draw_text_centered(label, DESIGN_WIDTH * 0.5, rect.y + 20.0, if sel { 4.0 } else { 3.5 }, [1.0, 1.0, 1.0, 1.0]);
         }
-        r.draw_rect(640.0, 136.0, 584.0, 492.0, UI_SURFACE);
-        r.draw_rect_outline(640.0, 136.0, 584.0, 492.0, 2.0, UI_BORDER);
-        r.draw_text("ENGINE STATUS", 674.0, 174.0, 3.0, UI_ACCENT);
-        r.draw_text("RENDERER: OPENGL ES 3.0 + SPARROW XML", 674.0, 232.0, 2.0, UI_TEXT);
-        r.draw_text("AUDIO: AAUDIO DUAL VOICES + SFX + MENU BGM", 674.0, 270.0, 2.0, UI_TEXT);
-        r.draw_text(&format!("SPRITES LOADED: {}", self.sprites.sheets.len()), 674.0, 308.0, 2.0, UI_TEXT);
-        r.draw_text("SCRIPTING: .GSCRIPT / CHART EVENTS ACTIVE", 674.0, 346.0, 2.0, UI_TEXT);
-        r.draw_text("CUTSCENE: DIALOGUE.JSON TYPEWRITER READY", 674.0, 384.0, 2.0, UI_TEXT);
-        r.draw_text("EDITOR: TOUCH 8-LANE X 16-STEP GRID", 674.0, 422.0, 2.0, UI_TEXT);
-        r.draw_text(&format!("DOWNSCROLL: {} (1-TAP IN OPTIONS)", on_off(self.save.settings.downscroll)), 674.0, 460.0, 2.0, UI_ACCENT);
-        r.draw_text(&format!("CONTROLS: {}", self.save.settings.touch.mode.label()), 674.0, 498.0, 2.0, UI_TEXT);
-        r.draw_text(&format!("MODS LOADED: {}", self.mod_manager.mods.len()), 674.0, 536.0, 2.0, UI_TEXT_MUTED);
-        r.draw_text("SAVE: GLES_SAVE.JSON PERSISTENT", 674.0, 574.0, 2.0, UI_TEXT_MUTED);
     }
 
     fn render_story_mode(&mut self) {
+        let _ = self.draw_image_key("menuDesat", 0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [0.98, 0.85, 0.35, 1.0]);
         let r = &mut self.renderer;
         render_header(r, "STORY MODE");
         r.draw_rect(80.0, 180.0, 1120.0, 160.0, UI_SURFACE_ALT);
@@ -1213,6 +1234,7 @@ impl Game {
     }
 
     fn render_freeplay(&mut self) {
+        let _ = self.draw_image_key("menuDesat", 0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [0.57, 0.44, 0.99, 1.0]);
         let r = &mut self.renderer;
         render_header(r, "FREEPLAY");
         for (d, name) in DIFFS.iter().enumerate() {
@@ -1237,6 +1259,7 @@ impl Game {
     }
 
     fn render_char_select(&mut self) {
+        let _ = self.draw_image_key("menuDesat", 0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [0.40, 0.65, 0.98, 1.0]);
         let r = &mut self.renderer;
         render_header(r, "CHARACTERS & STAGES");
         r.draw_text("PLAYER CHARACTER", 70.0, 114.0, 2.4, UI_TEXT_MUTED);
@@ -1331,12 +1354,21 @@ impl Game {
         };
         let px_per_ms = 0.45 * speed;
 
-        self.renderer.draw_rect(0.0, 560.0, DESIGN_WIDTH, 160.0, [0.09, 0.11, 0.15, 0.55]);
+        let has_stage = self.draw_image_key("stageback", -40.0, -40.0, DESIGN_WIDTH + 80.0, 580.0, [1.0, 1.0, 1.0, 1.0]);
+        if has_stage {
+            let _ = self.draw_image_key("stagefront", -40.0, 460.0, DESIGN_WIDTH + 80.0, 280.0, [1.0, 1.0, 1.0, 1.0]);
+            let _ = self.draw_image_key("stagecurtains", -40.0, -30.0, DESIGN_WIDTH + 80.0, 420.0, [1.0, 1.0, 1.0, 1.0]);
+        } else {
+            self.renderer.draw_rect(0.0, 560.0, DESIGN_WIDTH, 160.0, [0.09, 0.11, 0.15, 0.55]);
+        }
         let plr_accent = BUILTIN_CHARS[self.char_index % BUILTIN_CHARS.len()].1;
         let opp_pose = self.opp_pose.0;
         let plr_pose = self.player_pose.0;
-        self.render_character_or_sprite("dad", 310.0, 590.0, [0.92, 0.24, 0.30, 1.0], opp_pose);
-        self.render_character_or_sprite("bf", 930.0, 590.0, plr_accent, plr_pose);
+        if self.sprites.sheets.contains_key("gf") {
+            self.render_character_or_sprite("gf", DESIGN_WIDTH * 0.5, 560.0, [0.85, 0.25, 0.45, 1.0], -1);
+        }
+        self.render_character_or_sprite("dad", 290.0, 620.0, [0.92, 0.24, 0.30, 1.0], opp_pose);
+        self.render_character_or_sprite("bf", 960.0, 620.0, plr_accent, plr_pose);
 
         for base in [opp_start_x, plr_start_x] {
             self.renderer.draw_rect(base - 64.0, 0.0, lane_step * 3.0 + 128.0, DESIGN_HEIGHT, [0.06, 0.08, 0.11, 0.58]);
@@ -1447,9 +1479,22 @@ impl Game {
         self.renderer.draw_rect(hb_x - 3.0, hb_y - 3.0, hb_w + 6.0, hb_h + 6.0, UI_SURFACE);
         self.renderer.draw_rect(hb_x, hb_y, hb_w * (1.0 - ratio), hb_h, COLOR_HEALTH_RED);
         self.renderer.draw_rect(split_x, hb_y, hb_w * ratio, hb_h, COLOR_HEALTH_GREEN);
-        let icon_s = 28.0 + self.beat_bop * 8.0;
-        self.renderer.draw_rect(split_x - icon_s - 4.0, hb_y + hb_h * 0.5 - icon_s * 0.5, icon_s, icon_s, COLOR_HEALTH_RED);
-        self.renderer.draw_rect(split_x + 4.0, hb_y + hb_h * 0.5 - icon_s * 0.5, icon_s, icon_s, plr_accent);
+        let icon_s = 58.0 + self.beat_bop * 14.0;
+        let icon_y = hb_y + hb_h * 0.5 - icon_s * 0.5;
+        if let Some(img) = self.sprites.images.get("icon-dad") {
+            let u1 = if ratio > 0.80 { 1.0 } else { 0.5 };
+            let u0 = if ratio > 0.80 { 0.5 } else { 0.0 };
+            self.renderer.draw_textured_quad(img.tex_id, split_x - icon_s - 4.0, icon_y, icon_s, icon_s, u0, 0.0, u1, 1.0, [1.0, 1.0, 1.0, 1.0]);
+        } else {
+            self.renderer.draw_rect(split_x - 32.0, hb_y + hb_h * 0.5 - 16.0, 30.0, 30.0, COLOR_HEALTH_RED);
+        }
+        if let Some(img) = self.sprites.images.get("icon-bf") {
+            let u0 = if ratio < 0.20 { 0.5 } else { 0.0 };
+            let u1 = if ratio < 0.20 { 1.0 } else { 0.5 };
+            self.renderer.draw_textured_quad(img.tex_id, split_x + 4.0, icon_y, icon_s, icon_s, u0, 0.0, u1, 1.0, [1.0, 1.0, 1.0, 1.0]);
+        } else {
+            self.renderer.draw_rect(split_x + 4.0, hb_y + hb_h * 0.5 - 16.0, 30.0, 30.0, plr_accent);
+        }
 
         let hud = format!(
             "SCORE {}  |  MISS {}  |  ACC {:.1}%  |  RANK {}{}",
@@ -1489,6 +1534,7 @@ impl Game {
     }
 
     fn render_result(&mut self) {
+        let _ = self.draw_image_key("menuBG", 0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [0.35, 0.35, 0.45, 1.0]);
         let r = &mut self.renderer;
         r.draw_rect(0.0, 0.0, DESIGN_WIDTH, 6.0, UI_ACCENT);
         r.draw_text_centered(if self.new_highscore { "NEW HIGHSCORE!" } else { "RESULTS" }, DESIGN_WIDTH * 0.5, 72.0, 5.4, if self.new_highscore { UI_ACCENT } else { UI_TEXT });
@@ -1512,6 +1558,7 @@ impl Game {
     }
 
     fn render_mods(&mut self) {
+        let _ = self.draw_image_key("menuDesat", 0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [0.45, 0.80, 0.68, 1.0]);
         let r = &mut self.renderer;
         render_header(r, "MODS (GMOD V1)");
         r.draw_rect(DESIGN_WIDTH - 220.0, 24.0, 186.0, 46.0, UI_SURFACE_ALT);
@@ -1537,6 +1584,7 @@ impl Game {
     }
 
     fn render_options(&mut self) {
+        let _ = self.draw_image_key("menuDesat", 0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [0.92, 0.45, 0.65, 1.0]);
         let r = &mut self.renderer;
         render_header(r, "OPTIONS (TOUCH READY)");
         let tab_names = ["PREFS", "CONTROLS", "AUDIO", "SAVE"];
@@ -1631,7 +1679,7 @@ fn back_button_rect() -> Rect {
 }
 
 fn menu_button_rect(i: usize) -> Rect {
-    Rect { x: 56.0, y: 136.0 + i as f32 * 82.0, w: 520.0, h: 66.0 }
+    Rect { x: DESIGN_WIDTH * 0.5 - 300.0, y: 118.0 + i as f32 * 92.0, w: 600.0, h: 72.0 }
 }
 
 fn list_row_rect(i: usize) -> Rect {

@@ -3,7 +3,10 @@
 //! - Independent Master / Inst / Voices volume & player-voice muting on miss
 //! - OGG Vorbis (`lewton` + `ogg`) & 16-bit PCM WAV decoding
 //! - Procedural synth backing & countdown/miss/menu SFX
-//! - Native Android `AAudio` 48 kHz stereo output (API 26+)
+//! - Native Android `AAudio` 48 kHz stereo output with 3-tier compatibility fallback:
+//!   1. PCM_FLOAT + LOW_LATENCY
+//!   2. PCM_FLOAT + NONE (safe for MediaTek / Android 10)
+//!   3. PCM_I16   + NONE (universal fallback)
 
 use crate::core::constants::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 use std::fs::File;
@@ -114,11 +117,39 @@ impl AudioEngine {
         bpm: f64,
         duration_ms: f64,
     ) {
-        let inst = inst_path
-            .and_then(|p| decode_audio_file(p).ok())
-            .unwrap_or_else(|| synthesize_demo_track(bpm, duration_ms));
-        let voices_player = voices_player_path.and_then(|p| decode_audio_file(p).ok());
-        let voices_opponent = voices_opponent_path.and_then(|p| decode_audio_file(p).ok());
+        let inst = match inst_path {
+            Some(p) => match decode_audio_file(p) {
+                Ok(t) => {
+                    log::info!("Loaded inst: {} ({:.1}s)", p.display(), t.duration_ms / 1000.0);
+                    t
+                }
+                Err(e) => {
+                    log::warn!("Failed to decode inst {}: {e}; using synth fallback", p.display());
+                    synthesize_demo_track(bpm, duration_ms)
+                }
+            },
+            None => synthesize_demo_track(bpm, duration_ms),
+        };
+        let voices_player = voices_player_path.and_then(|p| match decode_audio_file(p) {
+            Ok(t) => {
+                log::info!("Loaded player voices: {} ({:.1}s)", p.display(), t.duration_ms / 1000.0);
+                Some(t)
+            }
+            Err(e) => {
+                log::warn!("Failed to decode player voices {}: {e}", p.display());
+                None
+            }
+        });
+        let voices_opponent = voices_opponent_path.and_then(|p| match decode_audio_file(p) {
+            Ok(t) => {
+                log::info!("Loaded opponent voices: {} ({:.1}s)", p.display(), t.duration_ms / 1000.0);
+                Some(t)
+            }
+            Err(e) => {
+                log::warn!("Failed to decode opponent voices {}: {e}", p.display());
+                None
+            }
+        });
 
         if let Ok(mut m) = self.mixer.lock() {
             m.inst = Some(inst);
@@ -131,9 +162,18 @@ impl AudioEngine {
     }
 
     pub fn load_menu_music(&mut self, path: &Path) -> bool {
-        let Ok(track) = decode_audio_file(path) else {
-            return false;
+        let track = match decode_audio_file(path) {
+            Ok(t) => t,
+            Err(e) => {
+                log::error!("Failed to load menu music {}: {e}", path.display());
+                return false;
+            }
         };
+        log::info!(
+            "Loaded menu music: {} ({:.1}s)",
+            path.display(),
+            track.duration_ms / 1000.0
+        );
         if let Ok(mut m) = self.mixer.lock() {
             m.inst = Some(track);
             m.voices_player = None;
@@ -388,22 +428,32 @@ mod android_aaudio {
 
     const AAUDIO_OK: i32 = 0;
     const AAUDIO_CALLBACK_CONTINUE: i32 = 0;
+    const AAUDIO_FORMAT_PCM_I16: i32 = 1;
     const AAUDIO_FORMAT_PCM_FLOAT: i32 = 2;
+    const AAUDIO_PERFORMANCE_MODE_NONE: i32 = 10;
     const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
+    const AAUDIO_DIRECTION_OUTPUT: i32 = 0;
+    const AAUDIO_USAGE_GAME: i32 = 14;
+    const AAUDIO_CONTENT_TYPE_MUSIC: i32 = 2;
 
     #[link(name = "aaudio")]
     extern "C" {
         fn AAudio_createStreamBuilder(builder: *mut *mut AAudioStreamBuilder) -> i32;
+        fn AAudioStreamBuilder_setDirection(builder: *mut AAudioStreamBuilder, dir: i32);
         fn AAudioStreamBuilder_setSampleRate(builder: *mut AAudioStreamBuilder, rate: i32);
         fn AAudioStreamBuilder_setChannelCount(builder: *mut AAudioStreamBuilder, channels: i32);
         fn AAudioStreamBuilder_setFormat(builder: *mut AAudioStreamBuilder, format: i32);
         fn AAudioStreamBuilder_setPerformanceMode(builder: *mut AAudioStreamBuilder, mode: i32);
+        fn AAudioStreamBuilder_setUsage(builder: *mut AAudioStreamBuilder, usage: i32);
+        fn AAudioStreamBuilder_setContentType(builder: *mut AAudioStreamBuilder, content_type: i32);
         fn AAudioStreamBuilder_setDataCallback(builder: *mut AAudioStreamBuilder, cb: AAudioDataCallback, user_data: *mut c_void);
         fn AAudioStreamBuilder_openStream(builder: *mut AAudioStreamBuilder, stream: *mut *mut AAudioStream) -> i32;
         fn AAudioStreamBuilder_delete(builder: *mut AAudioStreamBuilder) -> i32;
         fn AAudioStream_requestStart(stream: *mut AAudioStream) -> i32;
         fn AAudioStream_requestStop(stream: *mut AAudioStream) -> i32;
         fn AAudioStream_close(stream: *mut AAudioStream) -> i32;
+        fn AAudioStream_getFormat(stream: *mut AAudioStream) -> i32;
+        fn AAudioStream_getSampleRate(stream: *mut AAudioStream) -> i32;
     }
 
     struct CallbackCtx {
@@ -415,6 +465,8 @@ mod android_aaudio {
         inst_vol_bits: Arc<AtomicU32>,
         voices_vol_bits: Arc<AtomicU32>,
         mixer: Arc<Mutex<MixerState>>,
+        use_i16: bool,
+        mix_scratch: Mutex<Vec<f32>>,
     }
 
     pub struct AAudioHandle {
@@ -422,12 +474,8 @@ mod android_aaudio {
         _ctx: Box<CallbackCtx>,
     }
 
-    unsafe extern "C" fn data_cb(_stream: *mut AAudioStream, user_data: *mut c_void, audio_data: *mut c_void, num_frames: i32) -> i32 {
-        let ctx = &*(user_data as *const CallbackCtx);
-        let n_frames = num_frames.max(0) as usize;
-        let out = std::slice::from_raw_parts_mut(audio_data as *mut f32, n_frames * AUDIO_CHANNELS);
+    fn mix_into_f32(ctx: &CallbackCtx, out: &mut [f32], n_frames: usize) {
         out.fill(0.0);
-
         let master = f32::from_bits(ctx.master_vol_bits.load(Ordering::Relaxed));
         let inst_vol = f32::from_bits(ctx.inst_vol_bits.load(Ordering::Relaxed));
         let voices_vol = f32::from_bits(ctx.voices_vol_bits.load(Ordering::Relaxed));
@@ -474,7 +522,6 @@ mod android_aaudio {
                 ctx.position_frames.store(next_frame, Ordering::Relaxed);
             }
 
-            // Mix active one-shot SFX even when song is paused (menu sounds / countdown)
             m.sfx_queue.retain_mut(|sfx| {
                 let rem = (sfx.samples.len().saturating_sub(sfx.cursor)) / AUDIO_CHANNELS;
                 let take = n_frames.min(rem);
@@ -491,8 +538,60 @@ mod android_aaudio {
         for s in out.iter_mut() {
             *s = (*s * master).clamp(-0.98, 0.98);
         }
+    }
+
+    unsafe extern "C" fn data_cb(_stream: *mut AAudioStream, user_data: *mut c_void, audio_data: *mut c_void, num_frames: i32) -> i32 {
+        let ctx = &*(user_data as *const CallbackCtx);
+        let n_frames = num_frames.max(0) as usize;
+        let total_samples = n_frames * AUDIO_CHANNELS;
+
+        if ctx.use_i16 {
+            let out_i16 = std::slice::from_raw_parts_mut(audio_data as *mut i16, total_samples);
+            if let Ok(mut tmp) = ctx.mix_scratch.try_lock() {
+                if tmp.len() < total_samples {
+                    tmp.resize(total_samples, 0.0);
+                }
+                mix_into_f32(ctx, &mut tmp[..total_samples], n_frames);
+                for i in 0..total_samples {
+                    out_i16[i] = (tmp[i] * 32767.0) as i16;
+                }
+            } else {
+                out_i16.fill(0);
+            }
+        } else {
+            let out_f32 = std::slice::from_raw_parts_mut(audio_data as *mut f32, total_samples);
+            mix_into_f32(ctx, out_f32, n_frames);
+        }
 
         AAUDIO_CALLBACK_CONTINUE
+    }
+
+    unsafe fn try_open(
+        ctx_ptr: *mut c_void,
+        format: i32,
+        perf_mode: i32,
+    ) -> Result<*mut AAudioStream, i32> {
+        let mut builder: *mut AAudioStreamBuilder = ptr::null_mut();
+        let rc = AAudio_createStreamBuilder(&mut builder);
+        if rc != AAUDIO_OK || builder.is_null() {
+            return Err(rc);
+        }
+        AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
+        AAudioStreamBuilder_setSampleRate(builder, AUDIO_SAMPLE_RATE as i32);
+        AAudioStreamBuilder_setChannelCount(builder, AUDIO_CHANNELS as i32);
+        AAudioStreamBuilder_setFormat(builder, format);
+        AAudioStreamBuilder_setPerformanceMode(builder, perf_mode);
+        AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
+        AAudioStreamBuilder_setContentType(builder, AAUDIO_CONTENT_TYPE_MUSIC);
+        AAudioStreamBuilder_setDataCallback(builder, Some(data_cb), ctx_ptr);
+        let mut stream: *mut AAudioStream = ptr::null_mut();
+        let res = AAudioStreamBuilder_openStream(builder, &mut stream);
+        AAudioStreamBuilder_delete(builder);
+        if res != AAUDIO_OK || stream.is_null() {
+            Err(res)
+        } else {
+            Ok(stream)
+        }
     }
 
     pub fn start_stream(
@@ -505,36 +604,52 @@ mod android_aaudio {
         voices_vol_bits: Arc<AtomicU32>,
         mixer: Arc<Mutex<MixerState>>,
     ) -> Option<AAudioHandle> {
-        unsafe {
-            let mut builder: *mut AAudioStreamBuilder = ptr::null_mut();
-            if AAudio_createStreamBuilder(&mut builder) != AAUDIO_OK || builder.is_null() {
-                return None;
+        let mut ctx = Box::new(CallbackCtx {
+            playing,
+            looping,
+            player_voice_muted,
+            position_frames,
+            master_vol_bits,
+            inst_vol_bits,
+            voices_vol_bits,
+            mixer,
+            use_i16: false,
+            mix_scratch: Mutex::new(vec![0.0f32; 2048]),
+        });
+
+        let attempts = [
+            (AAUDIO_FORMAT_PCM_FLOAT, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY, "PCM_FLOAT+LOW_LATENCY"),
+            (AAUDIO_FORMAT_PCM_FLOAT, AAUDIO_PERFORMANCE_MODE_NONE, "PCM_FLOAT+NONE"),
+            (AAUDIO_FORMAT_PCM_I16, AAUDIO_PERFORMANCE_MODE_NONE, "PCM_I16+NONE"),
+        ];
+
+        for (fmt, mode, label) in attempts {
+            ctx.use_i16 = fmt == AAUDIO_FORMAT_PCM_I16;
+            let ctx_ptr = &mut *ctx as *mut CallbackCtx as *mut c_void;
+            unsafe {
+                match try_open(ctx_ptr, fmt, mode) {
+                    Ok(stream) => {
+                        let actual_fmt = AAudioStream_getFormat(stream);
+                        let actual_rate = AAudioStream_getSampleRate(stream);
+                        ctx.use_i16 = actual_fmt == AAUDIO_FORMAT_PCM_I16;
+                        let start_rc = AAudioStream_requestStart(stream);
+                        if start_rc == AAUDIO_OK {
+                            log::info!(
+                                "AAudio started ({label}): fmt={actual_fmt} rate={actual_rate}"
+                            );
+                            return Some(AAudioHandle { stream, _ctx: ctx });
+                        }
+                        log::warn!("AAudio requestStart failed ({label}): rc={start_rc}");
+                        AAudioStream_close(stream);
+                    }
+                    Err(e) => {
+                        log::warn!("AAudio openStream failed ({label}): rc={e}");
+                    }
+                }
             }
-            let ctx = Box::new(CallbackCtx {
-                playing,
-                looping,
-                player_voice_muted,
-                position_frames,
-                master_vol_bits,
-                inst_vol_bits,
-                voices_vol_bits,
-                mixer,
-            });
-            let ctx_ptr = &*ctx as *const CallbackCtx as *mut c_void;
-            AAudioStreamBuilder_setSampleRate(builder, AUDIO_SAMPLE_RATE as i32);
-            AAudioStreamBuilder_setChannelCount(builder, AUDIO_CHANNELS as i32);
-            AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
-            AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-            AAudioStreamBuilder_setDataCallback(builder, Some(data_cb), ctx_ptr);
-            let mut stream: *mut AAudioStream = ptr::null_mut();
-            let res = AAudioStreamBuilder_openStream(builder, &mut stream);
-            AAudioStreamBuilder_delete(builder);
-            if res != AAUDIO_OK || stream.is_null() {
-                return None;
-            }
-            AAudioStream_requestStart(stream);
-            Some(AAudioHandle { stream, _ctx: ctx })
         }
+        log::error!("All AAudio stream configurations failed!");
+        None
     }
 
     impl Drop for AAudioHandle {

@@ -1,44 +1,120 @@
 #!/usr/bin/env python3
 """
 Bundles official FunkinCrew/funkin.assets songs (charts + metadata + OGG audio),
-menu music (freakyMenu.ogg), and core PNG+XML character/icon sprites into
-android/app/src/main/assets/mods/fnf_official/ so gles engine.apk boots
-with real official FNF audio, charts, and sprites immediately.
+menu music (freakyMenu.ogg), and REAL FNF PNG+XML sprites (auto-downscaled <= 1536 px
+WITH matching Sparrow XML coordinate scaling for PowerVR GE8320 safety!) into
+android/app/src/main/assets/mods/fnf_official/.
 """
 import argparse
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
 
 CORE_SONGS = ["tutorial", "bopeebo", "fresh", "dadbattle"]
-CORE_IMAGES = [
-    ("shared/images/BOYFRIEND.png", "images/bf.png"),
-    ("shared/images/BOYFRIEND.xml", "images/bf.xml"),
-    ("shared/images/DADDY_DEAREST.png", "images/dad.png"),
-    ("shared/images/DADDY_DEAREST.xml", "images/dad.xml"),
-    ("shared/images/icons/icon-bf.png", "images/icon-bf.png"),
-    ("shared/images/icons/icon-dad.png", "images/icon-dad.png"),
-]
 MAX_TEX_PX = 1536
 
+# (target_name_in_images_dir, candidate_filenames_to_search_in_funkin_assets)
+SPAROW_TARGETS = [
+    ("bf", ["BOYFRIEND", "bf"]),
+    ("dad", ["DADDY_DEAREST", "dad"]),
+    ("gf", ["GF_assets", "gf"]),
+    ("notes", ["NOTE_assets", "notes"]),
+    ("logoBumpin", ["logoBumpin"]),
+]
 
-def copy_image_safe(src: Path, dst: Path) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if src.suffix.lower() in (".png", ".jpg", ".jpeg"):
-        try:
-            from PIL import Image
-            with Image.open(src) as im:
-                w, h = im.size
-                if max(w, h) > MAX_TEX_PX:
-                    scale = MAX_TEX_PX / max(w, h)
-                    im = im.resize((int(w * scale), int(h * scale)), Image.Resampling.BILINEAR)
-                    im.save(dst, optimize=True)
-                    print(f"Downscaled {src.name}: {w}x{h} -> {im.size[0]}x{im.size[1]}")
-                    return
-        except Exception:
-            pass
-    shutil.copy2(src, dst)
+STATIC_IMAGE_TARGETS = [
+    ("menuBG.png", ["menuBG.png"]),
+    ("menuDesat.png", ["menuDesat.png", "menuBGBlue.png"]),
+    ("stageback.png", ["stageback.png"]),
+    ("stagefront.png", ["stagefront.png"]),
+    ("stagecurtains.png", ["stagecurtains.png"]),
+    ("healthBar.png", ["healthBar.png"]),
+    ("icon-bf.png", ["icon-bf.png"]),
+    ("icon-dad.png", ["icon-dad.png"]),
+]
+
+
+def build_file_index(assets_root: Path) -> dict[str, list[Path]]:
+    idx: dict[str, list[Path]] = {}
+    for p in assets_root.rglob("*"):
+        if p.is_file() and p.suffix.lower() in (".png", ".xml"):
+            idx.setdefault(p.name.lower(), []).append(p)
+    # Prefer shared/preload/week1 over exclude/other folders
+    def rank(path: Path) -> tuple[int, int]:
+        s = str(path).lower()
+        if "exclude" in s:
+            r = 5
+        elif "/shared/" in s:
+            r = 0
+        elif "/preload/" in s:
+            r = 1
+        elif "/week1/" in s:
+            r = 2
+        else:
+            r = 3
+        return (r, len(s))
+    for k in idx:
+        idx[k].sort(key=rank)
+    return idx
+
+
+def scale_sparrow_xml(xml_text: str, sx: float, sy: float) -> str:
+    attrs_x = ("x", "width", "frameX", "frameWidth")
+    attrs_y = ("y", "height", "frameY", "frameHeight")
+
+    def repl_subtexture(m: re.Match) -> str:
+        tag = m.group(0)
+        for a in attrs_x:
+            tag = re.sub(
+                rf'\b{a}="(-?\d+)"',
+                lambda mm: f'{a}="{round(int(mm.group(1)) * sx)}"',
+                tag,
+            )
+        for a in attrs_y:
+            tag = re.sub(
+                rf'\b{a}="(-?\d+)"',
+                lambda mm: f'{a}="{round(int(mm.group(1)) * sy)}"',
+                tag,
+            )
+        return tag
+
+    return re.sub(r"<SubTexture\b[^>]*/>", repl_subtexture, xml_text)
+
+
+def copy_image_and_optional_xml(
+    png_src: Path,
+    png_dst: Path,
+    xml_src: Path | None = None,
+    xml_dst: Path | None = None,
+) -> tuple[float, float]:
+    png_dst.parent.mkdir(parents=True, exist_ok=True)
+    sx, sy = 1.0, 1.0
+    try:
+        from PIL import Image
+        with Image.open(png_src) as im:
+            w, h = im.size
+            if max(w, h) > MAX_TEX_PX:
+                scale = MAX_TEX_PX / max(w, h)
+                nw = max(1, round(w * scale))
+                nh = max(1, round(h * scale))
+                sx, sy = nw / w, nh / h
+                im = im.resize((nw, nh), Image.Resampling.BILINEAR)
+                im.save(png_dst, optimize=True)
+                print(f"Downscaled {png_src.name}: {w}x{h} -> {nw}x{nh} (scale {sx:.3f})")
+            else:
+                shutil.copy2(png_src, png_dst)
+    except Exception:
+        shutil.copy2(png_src, png_dst)
+
+    if xml_src and xml_dst and xml_src.exists():
+        xml_dst.parent.mkdir(parents=True, exist_ok=True)
+        txt = xml_src.read_text(encoding="utf-8", errors="replace")
+        if sx != 1.0 or sy != 1.0:
+            txt = scale_sparrow_xml(txt, sx, sy)
+        xml_dst.write_text(txt, encoding="utf-8")
+    return sx, sy
 
 
 def copy_song(assets_root: Path, out_songs_dir: Path, song_id: str, copied: list[str]) -> bool:
@@ -102,6 +178,8 @@ def main() -> int:
         shutil.rmtree(out_root)
     out_songs = out_root / "songs"
     out_songs.mkdir(parents=True, exist_ok=True)
+    out_images = out_root / "images"
+    out_images.mkdir(parents=True, exist_ok=True)
 
     if args.scope == "core":
         song_ids = CORE_SONGS
@@ -130,20 +208,60 @@ def main() -> int:
             print(f"Bundled menu music: {rel_menu}")
             break
 
-    # Core character/icon sprites (auto-downscaled <= 1536 px for PowerVR GE8320)
-    for src_rel, dst_rel in CORE_IMAGES:
-        src = assets_root / src_rel
-        if src.exists():
-            copy_image_safe(src, out_root / dst_rel)
-            copied_files.append(dst_rel)
-            print(f"Bundled sprite asset: {dst_rel}")
+    # Dynamic recursive asset index for real FNF sprites & backgrounds
+    file_idx = build_file_index(assets_root)
+
+    for target_stem, candidates in SPAROW_TARGETS:
+        found_png = None
+        found_xml = None
+        for stem in candidates:
+            png_hits = file_idx.get(f"{stem.lower()}.png", [])
+            xml_hits = file_idx.get(f"{stem.lower()}.xml", [])
+            if png_hits and xml_hits:
+                # Match same directory first if possible
+                for ph in png_hits:
+                    same_dir_xml = ph.with_suffix(".xml")
+                    if same_dir_xml.exists():
+                        found_png = ph
+                        found_xml = same_dir_xml
+                        break
+                if not found_png:
+                    found_png = png_hits[0]
+                    found_xml = xml_hits[0]
+                break
+        if found_png and found_xml:
+            copy_image_and_optional_xml(
+                found_png,
+                out_images / f"{target_stem}.png",
+                found_xml,
+                out_images / f"{target_stem}.xml",
+            )
+            copied_files.append(f"images/{target_stem}.png")
+            copied_files.append(f"images/{target_stem}.xml")
+            print(f"Bundled Sparrow sheet: {target_stem} <- {found_png.relative_to(assets_root)}")
+        else:
+            print(f"NOTE: Sparrow sheet not found for {target_stem} (tried {candidates})")
+
+    for dst_name, candidates in STATIC_IMAGE_TARGETS:
+        found_png = None
+        for cand in candidates:
+            hits = file_idx.get(cand.lower(), [])
+            if hits:
+                found_png = hits[0]
+                break
+        if found_png:
+            copy_image_and_optional_xml(found_png, out_images / dst_name)
+            copied_files.append(f"images/{dst_name}")
+            print(f"Bundled image: {dst_name} <- {found_png.relative_to(assets_root)}")
+        else:
+            print(f"NOTE: Image not found for {dst_name} (tried {candidates})")
 
     manifest = {
         "id": "fnf_official",
         "name": "FNF Official Assets",
         "author": "FunkinCrew",
-        "version": "1.1.0",
-        "description": f"Bundled official FNF assets ({args.scope}: {bundled_count} songs + sprites + menu music).",
+        "version": "1.2.0",
+        "description": f"Bundled official FNF assets ({args.scope}: {bundled_count} songs + real sprites + stage + menu music).",
         "priority": 100,
         "enabled": True,
         "engine_api": "1.0",

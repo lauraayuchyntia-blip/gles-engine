@@ -12,7 +12,7 @@ pub mod scripting;
 #[cfg(target_os = "android")]
 mod android_entry {
     use crate::core::constants::{DESIGN_HEIGHT, DESIGN_WIDTH};
-    use crate::game::Game;
+    use crate::game::{Game, ScreenState};
     use crate::render::gles3::Gles3Context;
     use crate::save::SaveData;
     use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
@@ -22,13 +22,9 @@ mod android_entry {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
-    /// Extracts bundled `assets/mods/fnf_official/` from the APK into `target_root`
-    /// once on first launch so ModManager can stream charts & OGG audio directly.
+    /// Extracts bundled `assets/mods/fnf_official/` from the APK into `target_root`.
+    /// Re-extracts automatically whenever `bundle_index.txt` changes across APK updates.
     fn extract_bundled_assets(app: &AndroidApp, target_root: &Path) {
-        let marker = target_root.join("mod.gmod.json");
-        if marker.exists() {
-            return;
-        }
         let mgr = app.asset_manager();
         let Ok(index_name) = CString::new("mods/fnf_official/bundle_index.txt") else {
             return;
@@ -41,6 +37,15 @@ mod android_entry {
         if index_asset.read_to_string(&mut index_text).is_err() {
             return;
         }
+
+        let local_index_path = target_root.join("bundle_index.txt");
+        if let Ok(existing) = std::fs::read_to_string(&local_index_path) {
+            if existing == index_text && target_root.join("mod.gmod.json").exists() {
+                log::info!("Bundled fnf_official assets already up to date.");
+                return;
+            }
+        }
+
         let mut extracted = 0usize;
         for line in index_text.lines() {
             let rel = line.trim();
@@ -52,6 +57,7 @@ mod android_entry {
                 continue;
             };
             let Some(mut asset) = mgr.open(&c_path) else {
+                log::warn!("Missing bundled asset inside APK: {asset_path}");
                 continue;
             };
             let out_path = target_root.join(rel);
@@ -63,7 +69,12 @@ mod android_entry {
                 extracted += 1;
             }
         }
-        log::info!("Extracted {extracted} bundled FNF asset files into {}", target_root.display());
+        let _ = std::fs::create_dir_all(target_root);
+        let _ = std::fs::write(&local_index_path, &index_text);
+        log::info!(
+            "Extracted {extracted} bundled FNF asset files into {}",
+            target_root.display()
+        );
     }
 
     #[no_mangle]
@@ -95,6 +106,12 @@ mod android_entry {
         let save_path = SaveData::default_path(save_base.as_deref());
 
         let mut game = Game::new(mod_paths, save_path);
+        log::info!(
+            "Audio active: {}, menu music: {:?}, sprites loaded: {}",
+            game.audio.is_active(),
+            game.menu_music_path,
+            game.sprites.total_loaded()
+        );
         let mut gl_ctx: Option<Gles3Context> = None;
         let mut last_frame = Instant::now();
         let mut should_quit = false;
@@ -126,6 +143,11 @@ mod android_entry {
                 PollEvent::Main(MainEvent::Pause) => {
                     if game.save.settings.auto_pause {
                         game.audio.pause();
+                    }
+                }
+                PollEvent::Main(MainEvent::Resume { .. }) => {
+                    if game.state != ScreenState::Play || !game.paused {
+                        game.audio.play();
                     }
                 }
                 PollEvent::Main(MainEvent::Destroy) => {
