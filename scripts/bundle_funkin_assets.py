@@ -18,8 +18,8 @@ MAX_TEX_PX = 1536
 # (target_name_in_images_dir, candidate_filenames_to_search_in_funkin_assets)
 SPAROW_TARGETS = [
     ("bf", ["BOYFRIEND", "bf"]),
-    ("dad", ["DADDY_DEAREST", "dad"]),
-    ("gf", ["GF_assets", "gf"]),
+    ("dad", ["DADDY_DEAREST", "daddy_dearest", "dadCar", "dad"]),
+    ("gf", ["GF_assets", "gf_assets", "gf"]),
     ("notes", ["NOTE_assets", "notes"]),
     ("logoBumpin", ["logoBumpin"]),
 ]
@@ -33,6 +33,13 @@ STATIC_IMAGE_TARGETS = [
     ("healthBar.png", ["healthBar.png"]),
     ("icon-bf.png", ["icon-bf.png"]),
     ("icon-dad.png", ["icon-dad.png"]),
+    ("ready.png", ["ready.png"]),
+    ("set.png", ["set.png"]),
+    ("go.png", ["go.png"]),
+    ("sick.png", ["sick.png"]),
+    ("good.png", ["good.png"]),
+    ("bad.png", ["bad.png"]),
+    ("shit.png", ["shit.png"]),
 ]
 
 
@@ -43,17 +50,21 @@ def build_file_index(assets_root: Path) -> dict[str, list[Path]]:
             idx.setdefault(p.name.lower(), []).append(p)
     # Prefer shared/preload/week1 over exclude/other folders
     def rank(path: Path) -> tuple[int, int]:
-        s = str(path).lower()
+        s = str(path).lower().replace("\\", "/")
         if "exclude" in s:
-            r = 5
-        elif "/shared/" in s:
+            r = 9
+        elif "storymenu/props" in s:
+            r = 8
+        elif "/shared/images/characters/" in s:
             r = 0
-        elif "/preload/" in s:
+        elif "/shared/" in s:
             r = 1
         elif "/week1/" in s:
             r = 2
-        else:
+        elif "/preload/" in s:
             r = 3
+        else:
+            r = 4
         return (r, len(s))
     for k in idx:
         idx[k].sort(key=rank)

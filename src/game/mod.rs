@@ -77,7 +77,7 @@ pub struct Game {
     pub input: InputState,
 
     // Menu music
-    menu_music_path: Option<PathBuf>,
+    pub menu_music_path: Option<PathBuf>,
     menu_music_playing: bool,
 
     // Menu navigation
@@ -165,6 +165,13 @@ impl Game {
             sprites.load_image("healthBar", &img_dir.join("healthBar.png"));
             sprites.load_image("icon-bf", &img_dir.join("icon-bf.png"));
             sprites.load_image("icon-dad", &img_dir.join("icon-dad.png"));
+            sprites.load_image("ready", &img_dir.join("ready.png"));
+            sprites.load_image("set", &img_dir.join("set.png"));
+            sprites.load_image("go", &img_dir.join("go.png"));
+            sprites.load_image("sick", &img_dir.join("sick.png"));
+            sprites.load_image("good", &img_dir.join("good.png"));
+            sprites.load_image("bad", &img_dir.join("bad.png"));
+            sprites.load_image("shit", &img_dir.join("shit.png"));
         }
 
         // Locate freakyMenu.ogg from bundled fnf_official or any enabled mod
@@ -1162,6 +1169,47 @@ impl Game {
         self.renderer.draw_character_silhouette(cx, base_y, 1.0, accent, pose, self.beat_bop);
     }
 
+    fn draw_note_sprite(&mut self, prefix: &str, cx: f32, cy: f32, size: f32, alpha: f32) -> bool {
+        if let Some(sheet) = self.sprites.sheets.get("notes") {
+            let candidates = [
+                prefix,
+                match prefix {
+                    "arrowLEFT" => "arrow static instance 1",
+                    "arrowDOWN" => "arrow static instance 2",
+                    "arrowUP" => "arrow static instance 3",
+                    "arrowRIGHT" => "arrow static instance 4",
+                    "purple0" => "purple",
+                    "blue0" => "blue",
+                    "green0" => "green",
+                    "red0" => "red",
+                    _ => prefix,
+                },
+            ];
+            for cand in candidates {
+                if let Some(frame) = sheet.atlas.frame_for_anim(cand, self.elapsed_sec, 24.0, true) {
+                    let u0 = frame.x as f32 / sheet.tex_width.max(1) as f32;
+                    let v0 = frame.y as f32 / sheet.tex_height.max(1) as f32;
+                    let u1 = (frame.x + frame.w) as f32 / sheet.tex_width.max(1) as f32;
+                    let v1 = (frame.y + frame.h) as f32 / sheet.tex_height.max(1) as f32;
+                    self.renderer.draw_textured_quad(
+                        sheet.tex_id,
+                        cx - size * 0.5,
+                        cy - size * 0.5,
+                        size,
+                        size,
+                        u0,
+                        v0,
+                        u1,
+                        v1,
+                        [1.0, 1.0, 1.0, alpha],
+                    );
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn draw_image_key(&mut self, key: &str, x: f32, y: f32, w: f32, h: f32, tint: [f32; 4]) -> bool {
         if let Some(img) = self.sprites.images.get(key) {
             self.renderer.draw_textured_quad(img.tex_id, x, y, w, h, 0.0, 0.0, 1.0, 1.0, tint);
@@ -1396,18 +1444,29 @@ impl Game {
             }
         }
 
+        let static_prefixes = ["arrowLEFT", "arrowDOWN", "arrowUP", "arrowRIGHT"];
+        let confirm_prefixes = ["left confirm", "down confirm", "up confirm", "right confirm"];
         for lane in 0..NUM_LANES {
-            self.renderer.draw_arrow(opp_start_x + lane as f32 * lane_step, receptor_y, arrow_size, lane as u8, [0.24, 0.27, 0.34, 0.85], [0.08, 0.09, 0.12, 1.0]);
+            let ox = opp_start_x + lane as f32 * lane_step;
+            if !self.draw_note_sprite(static_prefixes[lane], ox, receptor_y, arrow_size * 1.15, 0.92) {
+                self.renderer.draw_arrow(ox, receptor_y, arrow_size, lane as u8, [0.24, 0.27, 0.34, 0.85], [0.08, 0.09, 0.12, 1.0]);
+            }
             let flash = self.receptor_flash[lane];
-            let p_fill = [
-                0.24 + (COLOR_NOTES[lane][0] - 0.24) * flash,
-                0.27 + (COLOR_NOTES[lane][1] - 0.27) * flash,
-                0.34 + (COLOR_NOTES[lane][2] - 0.34) * flash,
-                1.0,
-            ];
-            self.renderer.draw_arrow(plr_start_x + lane as f32 * lane_step, receptor_y, arrow_size + flash * 8.0, lane as u8, p_fill, [0.05, 0.06, 0.08, 1.0]);
+            let px = plr_start_x + lane as f32 * lane_step;
+            let pref = if flash > 0.2 { confirm_prefixes[lane] } else { static_prefixes[lane] };
+            if !self.draw_note_sprite(pref, px, receptor_y, (arrow_size + flash * 10.0) * 1.15, 1.0) {
+                let p_fill = [
+                    0.24 + (COLOR_NOTES[lane][0] - 0.24) * flash,
+                    0.27 + (COLOR_NOTES[lane][1] - 0.27) * flash,
+                    0.34 + (COLOR_NOTES[lane][2] - 0.34) * flash,
+                    1.0,
+                ];
+                self.renderer.draw_arrow(px, receptor_y, arrow_size + flash * 8.0, lane as u8, p_fill, [0.05, 0.06, 0.08, 1.0]);
+            }
         }
 
+        let note_prefixes = ["purple0", "blue0", "green0", "red0"];
+        let mut draw_notes: Vec<(f32, f32, u8)> = Vec::new();
         if let Some(song) = &self.active_song {
             for n in &song.notes {
                 if n.hit && !n.holding { continue; }
@@ -1425,8 +1484,15 @@ impl Game {
                     self.renderer.draw_rect(cx - 12.0, trail_y, 24.0, trail_h, [c[0], c[1], c[2], 0.65]);
                 }
                 if !n.hit {
-                    self.renderer.draw_arrow(cx, y, arrow_size, n.lane, c, [0.02, 0.03, 0.04, 1.0]);
+                    draw_notes.push((cx, y, n.lane));
                 }
+            }
+        }
+        for (cx, y, lane) in draw_notes {
+            let pref = note_prefixes[(lane as usize) % NUM_LANES];
+            if !self.draw_note_sprite(pref, cx, y, arrow_size * 1.15, 1.0) {
+                let c = COLOR_NOTES[(lane as usize) % NUM_LANES];
+                self.renderer.draw_arrow(cx, y, arrow_size, lane, c, [0.02, 0.03, 0.04, 1.0]);
             }
         }
 
@@ -1457,16 +1523,39 @@ impl Game {
         }
 
         if self.countdown_step >= 0 {
-            let lbl = match self.countdown_step { 3 => "3", 2 => "2", 1 => "1", _ => "GO!" };
-            self.renderer.draw_text_centered(lbl, DESIGN_WIDTH * 0.5, 290.0, 11.0, UI_ACCENT);
+            let sprite_key = match self.countdown_step {
+                2 => Some("ready"),
+                1 => Some("set"),
+                0 => Some("go"),
+                _ => None,
+            };
+            let drew = sprite_key.map_or(false, |k| {
+                self.draw_image_key(k, DESIGN_WIDTH * 0.5 - 220.0, 210.0, 440.0, 180.0, [1.0, 1.0, 1.0, 1.0])
+            });
+            if !drew {
+                let lbl = match self.countdown_step { 3 => "3", 2 => "2", 1 => "1", _ => "GO!" };
+                self.renderer.draw_text_centered(lbl, DESIGN_WIDTH * 0.5, 290.0, 11.0, UI_ACCENT);
+            }
         } else if let Some((j, t, ms)) = self.last_judgement {
             let alpha = (t / 0.60).clamp(0.0, 1.0);
-            let mut jc = j.color();
-            jc[3] = alpha;
-            self.renderer.draw_text_centered(j.label(), DESIGN_WIDTH * 0.5, 290.0, 5.2, jc);
-            self.renderer.draw_text_centered(&format!("{} MS", ms), DESIGN_WIDTH * 0.5, 340.0, 2.0, [UI_TEXT_MUTED[0], UI_TEXT_MUTED[1], UI_TEXT_MUTED[2], alpha]);
+            let rkey = match j {
+                Judgement::Sick => Some("sick"),
+                Judgement::Good => Some("good"),
+                Judgement::Bad => Some("bad"),
+                Judgement::Shit => Some("shit"),
+                Judgement::Miss => None,
+            };
+            let drew = rkey.map_or(false, |k| {
+                self.draw_image_key(k, DESIGN_WIDTH * 0.5 - 125.0, 250.0, 250.0, 110.0, [1.0, 1.0, 1.0, alpha])
+            });
+            if !drew {
+                let mut jc = j.color();
+                jc[3] = alpha;
+                self.renderer.draw_text_centered(j.label(), DESIGN_WIDTH * 0.5, 290.0, 5.2, jc);
+            }
+            self.renderer.draw_text_centered(&format!("{} MS", ms), DESIGN_WIDTH * 0.5, 360.0, 2.0, [UI_TEXT_MUTED[0], UI_TEXT_MUTED[1], UI_TEXT_MUTED[2], alpha]);
             if self.tally.combo > 0 {
-                self.renderer.draw_text_centered(&format!("{}", self.tally.combo), DESIGN_WIDTH * 0.5, 366.0, 4.2, [UI_TEXT[0], UI_TEXT[1], UI_TEXT[2], alpha]);
+                self.renderer.draw_text_centered(&format!("{}", self.tally.combo), DESIGN_WIDTH * 0.5, 386.0, 4.2, [UI_TEXT[0], UI_TEXT[1], UI_TEXT[2], alpha]);
             }
         }
 
@@ -1476,7 +1565,9 @@ impl Game {
         let hb_y = if downscroll { 48.0 } else { 646.0 };
         let ratio = (self.health / HEALTH_MAX).clamp(0.0, 1.0);
         let split_x = hb_x + hb_w * (1.0 - ratio);
-        self.renderer.draw_rect(hb_x - 3.0, hb_y - 3.0, hb_w + 6.0, hb_h + 6.0, UI_SURFACE);
+        if !self.draw_image_key("healthBar", hb_x - 6.0, hb_y - 5.0, hb_w + 12.0, hb_h + 10.0, [1.0, 1.0, 1.0, 1.0]) {
+            self.renderer.draw_rect(hb_x - 3.0, hb_y - 3.0, hb_w + 6.0, hb_h + 6.0, UI_SURFACE);
+        }
         self.renderer.draw_rect(hb_x, hb_y, hb_w * (1.0 - ratio), hb_h, COLOR_HEALTH_RED);
         self.renderer.draw_rect(split_x, hb_y, hb_w * ratio, hb_h, COLOR_HEALTH_GREEN);
         let icon_s = 58.0 + self.beat_bop * 14.0;
