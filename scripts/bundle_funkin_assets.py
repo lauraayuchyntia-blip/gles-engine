@@ -17,11 +17,18 @@ MAX_TEX_PX = 1536
 
 # (target_name_in_images_dir, candidate_filenames_to_search_in_funkin_assets)
 SPAROW_TARGETS = [
-    ("bf", ["BOYFRIEND", "bf"]),
-    ("dad", ["DADDY_DEAREST", "daddy_dearest", "dadCar", "dad"]),
-    ("gf", ["GF_assets", "gf_assets", "gf"]),
+    ("bf", ["BOYFRIEND"]),
+    ("dad", ["DADDY_DEAREST", "daddy_dearest"]),
+    ("gf", ["GF_assets", "gf_assets"]),
     ("notes", ["NOTE_assets", "notes"]),
     ("logoBumpin", ["logoBumpin"]),
+    ("menu_story_mode", ["story_mode", "menu_story_mode"]),
+    ("menu_freeplay", ["freeplay", "menu_freeplay"]),
+    ("menu_options", ["options", "menu_options"]),
+    ("menu_credits", ["credits", "menu_credits"]),
+    ("story_bf", ["storymenu_bf", "bf"]),
+    ("story_dad", ["storymenu_dad", "dad"]),
+    ("story_gf", ["storymenu_gf", "gf"]),
 ]
 
 STATIC_IMAGE_TARGETS = [
@@ -40,6 +47,7 @@ STATIC_IMAGE_TARGETS = [
     ("good.png", ["good.png"]),
     ("bad.png", ["bad.png"]),
     ("shit.png", ["shit.png"]),
+    ("week1.png", ["week1.png"]),
 ]
 
 
@@ -229,8 +237,16 @@ def main() -> int:
             png_hits = file_idx.get(f"{stem.lower()}.png", [])
             xml_hits = file_idx.get(f"{stem.lower()}.xml", [])
             if png_hits and xml_hits:
-                # Match same directory first if possible
-                for ph in png_hits:
+                prefer_story = target_stem.startswith("story_")
+                prefer_menu = target_stem.startswith("menu_")
+                ordered = sorted(
+                    png_hits,
+                    key=lambda p: (
+                        0 if (prefer_story and "storymenu/props" in str(p).lower()) else
+                        0 if (prefer_menu and "mainmenu" in str(p).lower()) else 1,
+                    ),
+                )
+                for ph in ordered:
                     same_dir_xml = ph.with_suffix(".xml")
                     if same_dir_xml.exists():
                         found_png = ph

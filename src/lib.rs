@@ -243,8 +243,7 @@ mod android_entry {
                 unsafe {
                     ctx.render(
                         game.renderer.clear_color,
-                        &game.renderer.vertices,
-                        &game.renderer.tex_batches,
+                        &game.renderer.draws,
                     );
                 }
             }

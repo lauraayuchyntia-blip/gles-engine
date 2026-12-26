@@ -3,11 +3,11 @@
 //! - Textured sprite/atlas batching (PNG/JPEG, Sparrow XML frames)
 //! Zero Vulkan/wgpu overhead — built for PowerVR GE8320 / Android 10 stability.
 
-use crate::render::{TexVertex, Vertex};
+use crate::render::{DrawCmd, TexVertex, Vertex};
 
 #[cfg(target_os = "android")]
 mod imp {
-    use super::{TexVertex, Vertex};
+    use super::{DrawCmd, TexVertex, Vertex};
     use std::collections::HashMap;
     use std::ffi::{c_char, c_int, c_uint, c_void, CString};
     use std::ptr;
@@ -287,7 +287,7 @@ void main() {
             }
         }
 
-        pub unsafe fn render(&mut self, clear: [f32; 4], color_verts: &[Vertex], tex_batches: &[(u32, Vec<TexVertex>)]) {
+        pub unsafe fn render(&mut self, clear: [f32; 4], draws: &[DrawCmd]) {
             let (mut w, mut h) = (self.width, self.height);
             eglQuerySurface(self.display, self.surface, EGL_WIDTH, &mut w);
             eglQuerySurface(self.display, self.surface, EGL_HEIGHT, &mut h);
@@ -300,32 +300,34 @@ void main() {
             glClearColor(clear[0], clear[1], clear[2], clear[3]);
             glClear(GL_COLOR_BUFFER_BIT);
 
-            // 1. Draw textured sprite batches first (stages, characters, atlases)
-            if !tex_batches.is_empty() {
-                glUseProgram(self.tex_prog);
-                glActiveTexture(GL_TEXTURE0);
-                glUniform1i(self.tex_uniform, 0);
-                glBindVertexArray(self.tex_vao);
-                glBindBuffer(GL_ARRAY_BUFFER, self.tex_vbo);
-                for (tex_id, verts) in tex_batches {
-                    if verts.is_empty() {
-                        continue;
+            for cmd in draws {
+                match cmd {
+                    DrawCmd::Tex { tex_id, verts } => {
+                        if verts.is_empty() {
+                            continue;
+                        }
+                        if let Some(&gl_tex) = self.textures.get(tex_id) {
+                            glUseProgram(self.tex_prog);
+                            glActiveTexture(GL_TEXTURE0);
+                            glUniform1i(self.tex_uniform, 0);
+                            glBindVertexArray(self.tex_vao);
+                            glBindBuffer(GL_ARRAY_BUFFER, self.tex_vbo);
+                            glBindTexture(GL_TEXTURE_2D, gl_tex);
+                            glBufferData(GL_ARRAY_BUFFER, std::mem::size_of_val(verts.as_slice()) as isize, verts.as_ptr() as *const c_void, GL_DYNAMIC_DRAW);
+                            glDrawArrays(GL_TRIANGLES, 0, verts.len() as c_int);
+                        }
                     }
-                    if let Some(&gl_tex) = self.textures.get(tex_id) {
-                        glBindTexture(GL_TEXTURE_2D, gl_tex);
-                        glBufferData(GL_ARRAY_BUFFER, std::mem::size_of_val(verts.as_slice()) as isize, verts.as_ptr() as *const c_void, GL_DYNAMIC_DRAW);
-                        glDrawArrays(GL_TRIANGLES, 0, verts.len() as c_int);
+                    DrawCmd::Color(color_verts) => {
+                        if color_verts.is_empty() {
+                            continue;
+                        }
+                        glUseProgram(self.color_prog);
+                        glBindVertexArray(self.color_vao);
+                        glBindBuffer(GL_ARRAY_BUFFER, self.color_vbo);
+                        glBufferData(GL_ARRAY_BUFFER, std::mem::size_of_val(color_verts.as_slice()) as isize, color_verts.as_ptr() as *const c_void, GL_DYNAMIC_DRAW);
+                        glDrawArrays(GL_TRIANGLES, 0, color_verts.len() as c_int);
                     }
                 }
-            }
-
-            // 2. Draw colored geometry batch on top (notes, sustains, particles, HUD, menus)
-            if !color_verts.is_empty() {
-                glUseProgram(self.color_prog);
-                glBindVertexArray(self.color_vao);
-                glBindBuffer(GL_ARRAY_BUFFER, self.color_vbo);
-                glBufferData(GL_ARRAY_BUFFER, std::mem::size_of_val(color_verts) as isize, color_verts.as_ptr() as *const c_void, GL_DYNAMIC_DRAW);
-                glDrawArrays(GL_TRIANGLES, 0, color_verts.len() as c_int);
             }
 
             eglSwapBuffers(self.display, self.surface);
@@ -404,5 +406,5 @@ impl Gles3Context {
         Ok(Self { width: 1280, height: 720 })
     }
     pub fn upload_texture(&mut self, _id: u32, _w: u32, _h: u32, _rgba: &[u8]) {}
-    pub fn render(&mut self, _clear: [f32; 4], _color_verts: &[Vertex], _tex_batches: &[(u32, Vec<TexVertex>)]) {}
+    pub fn render(&mut self, _clear: [f32; 4], _draws: &[DrawCmd]) {}
 }

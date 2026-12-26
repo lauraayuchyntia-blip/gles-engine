@@ -172,6 +172,14 @@ impl Game {
             sprites.load_image("good", &img_dir.join("good.png"));
             sprites.load_image("bad", &img_dir.join("bad.png"));
             sprites.load_image("shit", &img_dir.join("shit.png"));
+            sprites.load_image("week1", &img_dir.join("week1.png"));
+            sprites.load_sparrow_pair("menu_story_mode", &img_dir.join("menu_story_mode.png"), &img_dir.join("menu_story_mode.xml"));
+            sprites.load_sparrow_pair("menu_freeplay", &img_dir.join("menu_freeplay.png"), &img_dir.join("menu_freeplay.xml"));
+            sprites.load_sparrow_pair("menu_options", &img_dir.join("menu_options.png"), &img_dir.join("menu_options.xml"));
+            sprites.load_sparrow_pair("menu_credits", &img_dir.join("menu_credits.png"), &img_dir.join("menu_credits.xml"));
+            sprites.load_sparrow_pair("story_bf", &img_dir.join("story_bf.png"), &img_dir.join("story_bf.xml"));
+            sprites.load_sparrow_pair("story_dad", &img_dir.join("story_dad.png"), &img_dir.join("story_dad.xml"));
+            sprites.load_sparrow_pair("story_gf", &img_dir.join("story_gf.png"), &img_dir.join("story_gf.xml"));
         }
 
         // Locate freakyMenu.ogg from bundled fnf_official or any enabled mod
@@ -402,7 +410,7 @@ impl Game {
                 self.state = ScreenState::MainMenu;
                 return;
             }
-            if (Rect { x: 80.0, y: 180.0, w: 1120.0, h: 160.0 }).contains(tx, ty) {
+            if (Rect { x: 60.0, y: 80.0, w: 1160.0, h: 560.0 }).contains(tx, ty) {
                 self.audio.play_sfx(SfxKind::Confirm);
                 self.story_active = true;
                 self.story_total_score = 0;
@@ -1165,6 +1173,16 @@ impl Game {
                 );
                 return;
             }
+            if let Some(frame) = sheet.atlas.frames.first() {
+                let u0 = frame.x as f32 / sheet.tex_width.max(1) as f32;
+                let v0 = frame.y as f32 / sheet.tex_height.max(1) as f32;
+                let u1 = (frame.x + frame.w) as f32 / sheet.tex_width.max(1) as f32;
+                let v1 = (frame.y + frame.h) as f32 / sheet.tex_height.max(1) as f32;
+                let draw_h = if key == "gf" { 300.0 } else { 320.0 };
+                let draw_w = draw_h * (frame.w.max(1) as f32 / frame.h.max(1) as f32);
+                self.renderer.draw_textured_quad(sheet.tex_id, cx - draw_w * 0.5, base_y - draw_h, draw_w, draw_h, u0, v0, u1, v1, [1.0, 1.0, 1.0, 1.0]);
+                return;
+            }
         }
         self.renderer.draw_character_silhouette(cx, base_y, 1.0, accent, pose, self.beat_bop);
     }
@@ -1205,6 +1223,55 @@ impl Game {
                     );
                     return true;
                 }
+            }
+        }
+        false
+    }
+
+    fn draw_sheet_any(&mut self, key: &str, prefixes: &[&str], cx: f32, cy: f32, draw_h: f32, fps: f64, alpha: f32) -> bool {
+        if let Some(sheet) = self.sprites.sheets.get(key) {
+            for pref in prefixes {
+                if let Some(frame) = sheet.atlas.frame_for_anim(pref, self.elapsed_sec, fps, true) {
+                    let u0 = frame.x as f32 / sheet.tex_width.max(1) as f32;
+                    let v0 = frame.y as f32 / sheet.tex_height.max(1) as f32;
+                    let u1 = (frame.x + frame.w) as f32 / sheet.tex_width.max(1) as f32;
+                    let v1 = (frame.y + frame.h) as f32 / sheet.tex_height.max(1) as f32;
+                    let dw = draw_h * (frame.w.max(1) as f32 / frame.h.max(1) as f32);
+                    self.renderer.draw_textured_quad(
+                        sheet.tex_id,
+                        cx - dw * 0.5,
+                        cy - draw_h * 0.5,
+                        dw,
+                        draw_h,
+                        u0,
+                        v0,
+                        u1,
+                        v1,
+                        [1.0, 1.0, 1.0, alpha],
+                    );
+                    return true;
+                }
+            }
+            // Fallback to first frame in atlas if prefix names differ across funkin.assets versions
+            if let Some(frame) = sheet.atlas.frames.first() {
+                let u0 = frame.x as f32 / sheet.tex_width.max(1) as f32;
+                let v0 = frame.y as f32 / sheet.tex_height.max(1) as f32;
+                let u1 = (frame.x + frame.w) as f32 / sheet.tex_width.max(1) as f32;
+                let v1 = (frame.y + frame.h) as f32 / sheet.tex_height.max(1) as f32;
+                let dw = draw_h * (frame.w.max(1) as f32 / frame.h.max(1) as f32);
+                self.renderer.draw_textured_quad(
+                    sheet.tex_id,
+                    cx - dw * 0.5,
+                    cy - draw_h * 0.5,
+                    dw,
+                    draw_h,
+                    u0,
+                    v0,
+                    u1,
+                    v1,
+                    [1.0, 1.0, 1.0, alpha],
+                );
+                return true;
             }
         }
         false
@@ -1253,32 +1320,67 @@ impl Game {
     }
 
     fn render_main_menu(&mut self) {
-        let has_bg = self.draw_image_key("menuBG", 0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [1.0, 0.96, 0.80, 1.0]);
-        let r = &mut self.renderer;
+        let has_bg = self.draw_image_key("menuBG", 0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [1.0, 0.95, 0.65, 1.0]);
         if !has_bg {
-            r.draw_rect(0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [0.99, 0.91, 0.44, 1.0]);
+            self.renderer.draw_rect(0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [0.99, 0.91, 0.44, 1.0]);
         }
-        r.draw_text_centered("FRIDAY NIGHT FUNKIN'", DESIGN_WIDTH * 0.5, 42.0, 4.6, [0.08, 0.08, 0.12, 0.95]);
         for (i, label) in MENU_ITEMS.iter().enumerate() {
             let rect = menu_button_rect(i);
             let sel = i == self.menu_index;
-            let bop = if sel { 4.0 * self.beat_bop } else { 0.0 };
-            let bg = if sel { [0.98, 0.44, 0.72, 0.95] } else { [0.06, 0.06, 0.10, 0.78] };
-            let outline = if sel { [1.0, 1.0, 1.0, 1.0] } else { [0.95, 0.95, 0.95, 0.45] };
-            r.draw_rect(rect.x - bop, rect.y - bop * 0.5, rect.w + bop * 2.0, rect.h + bop, bg);
-            r.draw_rect_outline(rect.x - bop, rect.y - bop * 0.5, rect.w + bop * 2.0, rect.h + bop, if sel { 4.0 } else { 2.0 }, outline);
-            r.draw_text_centered(label, DESIGN_WIDTH * 0.5, rect.y + 20.0, if sel { 4.0 } else { 3.5 }, [1.0, 1.0, 1.0, 1.0]);
+            let bop = if sel { 8.0 * self.beat_bop } else { 0.0 };
+            let sprite_info = match *label {
+                "STORY MODE" => Some(("menu_story_mode", if sel { &["story_mode white", "story_mode selected"][..] } else { &["story_mode basic", "story_mode idle"][..] })),
+                "FREEPLAY" => Some(("menu_freeplay", if sel { &["freeplay white", "freeplay selected"][..] } else { &["freeplay basic", "freeplay idle"][..] })),
+                "OPTIONS" => Some(("menu_options", if sel { &["options white", "options selected"][..] } else { &["options basic", "options idle"][..] })),
+                "MODS" => Some(("menu_credits", if sel { &["credits white", "credits selected"][..] } else { &["credits basic", "credits idle"][..] })),
+                _ => None,
+            };
+            let drew_sprite = if let Some((sk, prefs)) = sprite_info {
+                self.draw_sheet_any(sk, prefs, DESIGN_WIDTH * 0.5, rect.y + rect.h * 0.5, (if sel { 92.0 } else { 76.0 }) + bop, 24.0, 1.0)
+            } else {
+                false
+            };
+            if !drew_sprite {
+                let scale = if sel { 4.4 } else { 3.5 };
+                let cy = rect.y + 18.0;
+                // Thick black comic outline behind bold white text (authentic FNF bubble look)
+                self.renderer.draw_text_centered(label, DESIGN_WIDTH * 0.5 - 3.0, cy + 3.0, scale, [0.0, 0.0, 0.0, 1.0]);
+                self.renderer.draw_text_centered(label, DESIGN_WIDTH * 0.5 + 3.0, cy + 3.0, scale, [0.0, 0.0, 0.0, 1.0]);
+                self.renderer.draw_text_centered(label, DESIGN_WIDTH * 0.5, cy - 3.0, scale, [0.0, 0.0, 0.0, 1.0]);
+                self.renderer.draw_text_centered(label, DESIGN_WIDTH * 0.5, cy + 4.0, scale, [0.0, 0.0, 0.0, 1.0]);
+                self.renderer.draw_text_centered(label, DESIGN_WIDTH * 0.5, cy, scale, if sel { [1.0, 0.98, 0.85, 1.0] } else { [1.0, 1.0, 1.0, 0.95] });
+            }
         }
     }
 
     fn render_story_mode(&mut self) {
-        let _ = self.draw_image_key("menuDesat", 0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [0.98, 0.85, 0.35, 1.0]);
-        let r = &mut self.renderer;
-        render_header(r, "STORY MODE");
-        r.draw_rect(80.0, 180.0, 1120.0, 160.0, UI_SURFACE_ALT);
-        r.draw_rect_outline(80.0, 180.0, 1120.0, 160.0, 2.0, UI_ACCENT);
-        r.draw_text("WEEK 1  -  GLES ENGINE SHOWCASE", 120.0, 218.0, 3.8, UI_TEXT);
-        r.draw_text(&format!("{} TRACKS  |  DIFFICULTY: {}  |  TAP TO PLAY", self.mod_manager.songs.len(), DIFFS[self.diff_index].to_uppercase()), 120.0, 276.0, 2.2, UI_TEXT_MUTED);
+        self.renderer.draw_rect(0.0, 0.0, DESIGN_WIDTH, DESIGN_HEIGHT, [0.0, 0.0, 0.0, 1.0]);
+        // Top black header bar
+        self.renderer.draw_text(&format!("LEVEL SCORE: {}", self.tally.score), 36.0, 18.0, 2.6, [1.0, 1.0, 1.0, 1.0]);
+        self.renderer.draw_text("DADDY DEAREST", DESIGN_WIDTH - 340.0, 18.0, 2.6, [0.68, 0.68, 0.68, 1.0]);
+        // Middle FNF yellow strip with real animated props
+        self.renderer.draw_rect(0.0, 64.0, DESIGN_WIDTH, 392.0, [0.98, 0.81, 0.32, 1.0]);
+        if !self.draw_sheet_any("story_dad", &["Dad idle dance", "idle"], 250.0, 270.0, 320.0, 12.0, 1.0) {
+            self.render_character_or_sprite("dad", 250.0, 430.0, [0.92, 0.24, 0.30, 1.0], -1);
+        }
+        if !self.draw_sheet_any("story_bf", &["BF idle dance", "idle"], DESIGN_WIDTH * 0.5, 290.0, 290.0, 12.0, 1.0) {
+            self.render_character_or_sprite("bf", DESIGN_WIDTH * 0.5, 430.0, [0.19, 0.69, 0.82, 1.0], -1);
+        }
+        if !self.draw_sheet_any("story_gf", &["GF Dancing Beat", "idle"], DESIGN_WIDTH - 250.0, 280.0, 300.0, 12.0, 1.0) {
+            self.render_character_or_sprite("gf", DESIGN_WIDTH - 250.0, 430.0, [0.85, 0.25, 0.45, 1.0], -1);
+        }
+        // Bottom black area: TRACKS (left), WEEK 1 banner (center), < NORMAL > (right)
+        self.renderer.draw_text("TRACKS", 130.0, 492.0, 2.6, [0.90, 0.34, 0.47, 1.0]);
+        for (i, trk) in ["BOPEEBO", "FRESH", "DADBATTLE"].iter().enumerate() {
+            self.renderer.draw_text(trk, 118.0, 540.0 + i as f32 * 34.0, 2.2, [0.90, 0.34, 0.47, 1.0]);
+        }
+        if !self.draw_image_key("week1", DESIGN_WIDTH * 0.5 - 200.0, 490.0, 400.0, 110.0, [1.0, 1.0, 1.0, 1.0]) {
+            self.renderer.draw_text_centered("WEEK 1", DESIGN_WIDTH * 0.5, 520.0, 5.2, [1.0, 1.0, 1.0, 1.0]);
+        }
+        self.renderer.draw_text_centered(&format!("< {} >", DIFFS[self.diff_index].to_uppercase()), DESIGN_WIDTH - 210.0, 522.0, 3.4, [1.0, 0.94, 0.35, 1.0]);
+        self.renderer.draw_text_centered("TAP TO PLAY", DESIGN_WIDTH * 0.5, 650.0, 2.4, [0.85, 0.85, 0.85, 0.9]);
+        // Back button top-left
+        self.renderer.draw_rect(12.0, 14.0, 0.0, 0.0, [0.0, 0.0, 0.0, 0.0]);
     }
 
     fn render_freeplay(&mut self) {
@@ -1418,9 +1520,7 @@ impl Game {
         self.render_character_or_sprite("dad", 290.0, 620.0, [0.92, 0.24, 0.30, 1.0], opp_pose);
         self.render_character_or_sprite("bf", 960.0, 620.0, plr_accent, plr_pose);
 
-        for base in [opp_start_x, plr_start_x] {
-            self.renderer.draw_rect(base - 64.0, 0.0, lane_step * 3.0 + 128.0, DESIGN_HEIGHT, [0.06, 0.08, 0.11, 0.58]);
-        }
+        // No dark boxes covering BF / Dad / GF — clean open stage just like official FNF!
 
         let zones = compute_touch_zones(&self.save.settings.touch);
         match self.save.settings.touch.mode {
@@ -1565,11 +1665,10 @@ impl Game {
         let hb_y = if downscroll { 48.0 } else { 646.0 };
         let ratio = (self.health / HEALTH_MAX).clamp(0.0, 1.0);
         let split_x = hb_x + hb_w * (1.0 - ratio);
-        if !self.draw_image_key("healthBar", hb_x - 6.0, hb_y - 5.0, hb_w + 12.0, hb_h + 10.0, [1.0, 1.0, 1.0, 1.0]) {
-            self.renderer.draw_rect(hb_x - 3.0, hb_y - 3.0, hb_w + 6.0, hb_h + 6.0, UI_SURFACE);
-        }
+        self.renderer.draw_rect(hb_x - 4.0, hb_y - 4.0, hb_w + 8.0, hb_h + 8.0, [0.0, 0.0, 0.0, 1.0]);
         self.renderer.draw_rect(hb_x, hb_y, hb_w * (1.0 - ratio), hb_h, COLOR_HEALTH_RED);
         self.renderer.draw_rect(split_x, hb_y, hb_w * ratio, hb_h, COLOR_HEALTH_GREEN);
+        let _ = self.draw_image_key("healthBar", hb_x - 6.0, hb_y - 5.0, hb_w + 12.0, hb_h + 10.0, [1.0, 1.0, 1.0, 0.35]);
         let icon_s = 58.0 + self.beat_bop * 14.0;
         let icon_y = hb_y + hb_h * 0.5 - icon_s * 0.5;
         if let Some(img) = self.sprites.images.get("icon-dad") {
