@@ -1,0 +1,113 @@
+name: Build FNF V-Slice Rust Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    env:
+      RUST_BACKTRACE: 1
+      NDK_VERSION: "26.3.11579264"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sparse-clone & bundle official FunkinCrew/funkin.assets
+        run: |
+          set -e
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/FunkinCrew/funkin.assets.git /tmp/funkin-assets
+          cd /tmp/funkin-assets
+          git sparse-checkout set \
+            preload/images/mainmenu \
+            preload/images/storymenu \
+            preload/images/icons \
+            preload/images/ui/popup/funkin \
+            preload/music/freakyMenu \
+            preload/sounds \
+            preload/data/songs/bopeebo \
+            preload/data/songs/fresh \
+            preload/data/songs/dad-battle \
+            preload/data/songs/tutorial \
+            preload/images/logoBumpin.png \
+            preload/images/logoBumpin.xml \
+            preload/images/NOTE_assets.png \
+            preload/images/NOTE_assets.xml \
+            preload/images/menuBG.png \
+            preload/images/menuDesat.png \
+            shared/images/stageback.png \
+            shared/images/stagefront.png \
+            shared/images/stagecurtains.png \
+            shared/images/healthBar.png \
+            shared/images/ui/countdown/funkin \
+            songs/bopeebo \
+            songs/fresh \
+            songs/dad-battle \
+            songs/tutorial
+          cd "$GITHUB_WORKSPACE"
+          python3 -m pip install --quiet pillow
+          python3 scripts/bundle_vslice_assets.py --repo /tmp/funkin-assets --out android/app/src/main/assets/vslice
+          du -sh android/app/src/main/assets/vslice
+
+      - name: Install Rust toolchain & Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Setup Android SDK & pinned NDK r26 LTS
+        run: |
+          set -e
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null
+          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0" "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Run Rust unit tests
+        run: cargo test --lib
+
+      - name: Compile Rust engine (.so) for arm64-v8a and armeabi-v7a
+        run: |
+          cargo ndk --platform 26 \
+            -t arm64-v8a -t armeabi-v7a \
+            -o android/app/src/main/jniLibs \
+            build --release --lib
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+          validate-wrappers: false
+
+      - name: Build Debug APK (Infinix Hot 9 Play compatible)
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+
+      - name: Locate & verify APK
+        id: find_apk
+        run: |
+          APK=$(find android/app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "No APK found!"
+            exit 1
+          fi
+          ls -lh "$APK"
+          echo "apk_path=$APK" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fnf-vslice-rust-android-debug-apk
+          path: ${{ steps.find_apk.outputs.apk_path }}
+          if-no-files-found: error

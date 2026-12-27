@@ -1,0 +1,28 @@
+[package]
+name = "fnf-vslice-rs"
+version = "0.8.7"
+edition = "2021"
+description = "Friday Night Funkin' V-Slice Rust + OpenGL ES 3.0 Android port"
+
+[lib]
+name = "fnf_vslice_rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+lewton = "0.10"
+roxmltree = "0.20"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+log = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = "0.14"
+ndk-sys = "0.5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
