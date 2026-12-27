@@ -30,7 +30,7 @@ jobs:
             /preload/sounds/ \
             /preload/data/songs/bopeebo/ \
             /preload/data/songs/fresh/ \
-            /preload/data/songs/dad-battle/ \
+            /preload/data/songs/dadbattle/ \
             /preload/data/songs/tutorial/ \
             /preload/images/logoBumpin.png \
             /preload/images/logoBumpin.xml \
@@ -45,7 +45,7 @@ jobs:
             /shared/images/ui/countdown/funkin/ \
             /songs/bopeebo/ \
             /songs/fresh/ \
-            /songs/dad-battle/ \
+            /songs/dadbattle/ \
             /songs/tutorial/
           cd "$GITHUB_WORKSPACE"
           python3 -m pip install --quiet pillow

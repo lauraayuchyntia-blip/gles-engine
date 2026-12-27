@@ -289,26 +289,28 @@ mod android_entry {
                 _ => {}
             });
 
-            let _ = app.input_events(|ev| {
-                if let InputEvent::MotionEvent(me) = ev {
-                    let action = me.action();
-                    let idx = me.pointer_index();
-                    let p = me.pointer_at_index(idx);
-                    let vx = (p.x() / screen_w.max(1) as f32) * VIRTUAL_W;
-                    let vy = (p.y() / screen_h.max(1) as f32) * VIRTUAL_H;
-                    match action {
-                        MotionAction::Down | MotionAction::PointerDown => {
-                            game.handle_pointer_down(&store, vx, vy);
+            if let Ok(mut iter) = app.input_events_iter() {
+                while iter.next(|ev| {
+                    if let InputEvent::MotionEvent(me) = ev {
+                        let action = me.action();
+                        let idx = me.pointer_index();
+                        let p = me.pointer_at_index(idx);
+                        let vx = (p.x() / screen_w.max(1) as f32) * VIRTUAL_W;
+                        let vy = (p.y() / screen_h.max(1) as f32) * VIRTUAL_H;
+                        match action {
+                            MotionAction::Down | MotionAction::PointerDown => {
+                                game.handle_pointer_down(&store, vx, vy);
+                            }
+                            MotionAction::Up | MotionAction::PointerUp | MotionAction::Cancel => {
+                                game.handle_pointer_up(vx);
+                            }
+                            _ => {}
                         }
-                        MotionAction::Up | MotionAction::PointerUp | MotionAction::Cancel => {
-                            game.handle_pointer_up(vx);
-                        }
-                        _ => {}
+                        return InputStatus::Handled;
                     }
-                    return InputStatus::Handled;
-                }
-                InputStatus::Unhandled
-            });
+                    InputStatus::Unhandled
+                }) {}
+            }
 
             flush_actions(&store, &audio, &mut game);
 

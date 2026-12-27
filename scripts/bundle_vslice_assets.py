@@ -86,7 +86,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", required=True, help="Path to FunkinCrew/funkin.assets checkout")
     ap.add_argument("--out", default="android/app/src/main/assets/vslice")
-    ap.add_argument("--songs", nargs="*", default=["bopeebo", "fresh", "dad-battle", "tutorial"])
+    ap.add_argument("--songs", nargs="*", default=["bopeebo", "fresh", "dadbattle", "tutorial"])
     args = ap.parse_args()
 
     repo = Path(args.repo)

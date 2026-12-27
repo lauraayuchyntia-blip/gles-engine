@@ -231,7 +231,7 @@ pub mod gl {
     pub type GLenum = u32;
     pub type GLsizei = i32;
     pub type GLboolean = u8;
-    pub type GLchar = i8;
+    pub type GLchar = core::ffi::c_char;
     pub type GLfloat = f32;
     pub type GLbitfield = u32;
     pub type GLsizeiptr = isize;
