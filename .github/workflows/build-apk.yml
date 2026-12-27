@@ -20,32 +20,33 @@ jobs:
           set -e
           git clone --depth 1 --filter=blob:none --sparse https://github.com/FunkinCrew/funkin.assets.git /tmp/funkin-assets
           cd /tmp/funkin-assets
+          git sparse-checkout init --no-cone
           git sparse-checkout set \
-            preload/images/mainmenu \
-            preload/images/storymenu \
-            preload/images/icons \
-            preload/images/ui/popup/funkin \
-            preload/music/freakyMenu \
-            preload/sounds \
-            preload/data/songs/bopeebo \
-            preload/data/songs/fresh \
-            preload/data/songs/dad-battle \
-            preload/data/songs/tutorial \
-            preload/images/logoBumpin.png \
-            preload/images/logoBumpin.xml \
-            preload/images/NOTE_assets.png \
-            preload/images/NOTE_assets.xml \
-            preload/images/menuBG.png \
-            preload/images/menuDesat.png \
-            shared/images/stageback.png \
-            shared/images/stagefront.png \
-            shared/images/stagecurtains.png \
-            shared/images/healthBar.png \
-            shared/images/ui/countdown/funkin \
-            songs/bopeebo \
-            songs/fresh \
-            songs/dad-battle \
-            songs/tutorial
+            /preload/images/mainmenu/ \
+            /preload/images/storymenu/ \
+            /preload/images/icons/ \
+            /preload/images/ui/popup/funkin/ \
+            /preload/music/freakyMenu/ \
+            /preload/sounds/ \
+            /preload/data/songs/bopeebo/ \
+            /preload/data/songs/fresh/ \
+            /preload/data/songs/dad-battle/ \
+            /preload/data/songs/tutorial/ \
+            /preload/images/logoBumpin.png \
+            /preload/images/logoBumpin.xml \
+            /preload/images/NOTE_assets.png \
+            /preload/images/NOTE_assets.xml \
+            /preload/images/menuBG.png \
+            /preload/images/menuDesat.png \
+            /shared/images/stageback.png \
+            /shared/images/stagefront.png \
+            /shared/images/stagecurtains.png \
+            /shared/images/healthBar.png \
+            /shared/images/ui/countdown/funkin/ \
+            /songs/bopeebo/ \
+            /songs/fresh/ \
+            /songs/dad-battle/ \
+            /songs/tutorial/
           cd "$GITHUB_WORKSPACE"
           python3 -m pip install --quiet pillow
           python3 scripts/bundle_vslice_assets.py --repo /tmp/funkin-assets --out android/app/src/main/assets/vslice
